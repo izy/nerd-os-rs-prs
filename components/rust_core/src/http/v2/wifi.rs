@@ -36,8 +36,8 @@ pub fn wifi_scan(nets: &[WifiNetwork]) -> Json {
 }
 
 /// `GET /api/v2/wifi/scan`: only while the access point is up (the
-/// station is disconnected for the scan); the CORS headers after that
-/// check.
+/// station is disconnected for the scan), at most every 30 s (in between,
+/// the last scan's networks); the CORS headers after that check.
 pub fn scan(req: &mut Request) -> EspErr {
     if !crate::net::netmgr::ap_active() {
         return send_err(

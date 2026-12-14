@@ -747,15 +747,66 @@ fn fill(field: &mut [u8], src: &[u8]) {
 }
 
 /// A network of the scan.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScanResult {
     pub ssid: CString,
     pub rssi: i8,
     pub authmode: c_int,
 }
 
+/// A scan disconnects the station. Scans one after the other (anyone on the
+/// open access point can ask for them) would keep it from connecting, and
+/// the access point stays up until it does: a scan within this time of the
+/// last one gets the last one's networks.
+const SCAN_INTERVAL_US: i64 = 30_000_000;
+
+/// The last scan: when it started, and its networks (None: it failed or
+/// runs).
+#[derive(Default)]
+struct LastScan {
+    started_us: Option<i64>,
+    networks: Option<Vec<ScanResult>>,
+}
+
+impl LastScan {
+    /// The last scan's result if it started less than [`SCAN_INTERVAL_US`]
+    /// ago; otherwise None, and a scan starting now is noted.
+    fn reuse(&mut self, now_us: i64) -> Option<Result<Vec<ScanResult>, EspErr>> {
+        if let Some(t) = self.started_us {
+            if now_us.saturating_sub(t) < SCAN_INTERVAL_US {
+                return Some(self.networks.clone().ok_or(ESP_ERR_INVALID_STATE));
+            }
+        }
+        self.started_us = Some(now_us);
+        self.networks = None;
+        None
+    }
+
+    fn done(&mut self, result: &Result<Vec<ScanResult>, EspErr>) {
+        self.networks = result.as_ref().ok().cloned();
+    }
+}
+
+static LAST_SCAN: Mutex<LastScan> = Mutex::new(LastScan {
+    started_us: None,
+    networks: None,
+});
+
 /// Scans for networks (only while the access point is up: the request
-/// comes in over it, the station is disconnected meanwhile).
+/// comes in over it, the station is disconnected meanwhile), at most every
+/// [`SCAN_INTERVAL_US`]: in between, the last scan's networks.
 pub fn scan() -> Result<Vec<ScanResult>, EspErr> {
+    let last = || LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = last().reuse(crate::util::cutil::now_us()) {
+        log!(Info, TAG, "WiFi scan: the last scan's networks");
+        return r;
+    }
+    let r = scan_now();
+    last().done(&r);
+    r
+}
+
+fn scan_now() -> Result<Vec<ScanResult>, EspErr> {
     if !wifi_state::wifi_state_scan_begin() {
         log!(Warn, TAG, "WiFi scan already in progress");
         return Err(ESP_ERR_INVALID_STATE);
@@ -1014,5 +1065,29 @@ mod tests {
         assert!(field[4..].iter().all(|&b| b == 0));
         fill(&mut field, &[b'x'; 40]);
         assert_eq!(field, [b'x'; 32]);
+    }
+
+    #[test]
+    fn a_scan_at_most_every_30_s() {
+        let net = |ssid: &CStr| ScanResult {
+            ssid: ssid.into(),
+            rssi: -50,
+            authmode: 3,
+        };
+        let mut last = LastScan::default();
+        // the first scan runs
+        assert!(last.reuse(1_000_000).is_none());
+        // a request while it runs: no networks yet
+        assert_eq!(last.reuse(2_000_000), Some(Err(ESP_ERR_INVALID_STATE)));
+        last.done(&Ok(vec![net(c"home")]));
+        // within 30 s of its start: its networks, no scan
+        assert_eq!(last.reuse(30_999_999), Some(Ok(vec![net(c"home")])));
+        // then a new one
+        assert!(last.reuse(31_000_000).is_none());
+        // a failed scan is not tried again within 30 s either: each try
+        // disconnects the station too
+        last.done(&Err(ESP_ERR_TIMEOUT));
+        assert_eq!(last.reuse(60_999_999), Some(Err(ESP_ERR_INVALID_STATE)));
+        assert!(last.reuse(61_000_000).is_none());
     }
 }
