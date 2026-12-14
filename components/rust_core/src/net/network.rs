@@ -235,19 +235,16 @@ mod sys {
     /// open networks only without a password.
     pub fn set_sta_config(ssid: &[u8], pass: &[u8]) -> EspErr {
         let mut c = raw::wifi_config_t::default();
-        // SAFETY: the `sta` union field is the one written and read by IF_STA; ssid and
-        // password keep their last byte 0; `c` is a live local that is copied
+        // SAFETY: the `sta` union field is the one written and read by IF_STA;
+        // `c` is a live local that is copied
         unsafe {
             let sta = &mut c.sta;
             sta.scan_method = raw::wifi_scan_method_t_WIFI_ALL_CHANNEL_SCAN;
             sta.sort_method = raw::wifi_sort_method_t_WIFI_CONNECT_AP_BY_SIGNAL;
             sta.pmf_cfg.capable = true;
             sta.pmf_cfg.required = false;
-            // NUL-terminated within the fields
-            let n = ssid.len().min(sta.ssid.len() - 1);
-            sta.ssid[..n].copy_from_slice(&ssid[..n]);
-            let n = pass.len().min(sta.password.len() - 1);
-            sta.password[..n].copy_from_slice(&pass[..n]);
+            super::fill(&mut sta.ssid, ssid);
+            super::fill(&mut sta.password, pass);
             sta.threshold.authmode = if pass.is_empty() {
                 raw::wifi_auth_mode_t_WIFI_AUTH_OPEN
             } else {
@@ -738,6 +735,17 @@ pub fn wifi_init(ssid: &[u8], pass: &[u8], hostname: &CStr) -> Option<NetifRef> 
     sta
 }
 
+/// `src` into a WiFi config field, the rest zeros. A value may fill the
+/// field: the WiFi library reads it without a NUL (ESP-IDF's provisioning
+/// notes it for the SSID, of up to 32 bytes; a password of 64 characters
+/// is a hex PSK, which its supplicant checks for).
+#[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+fn fill(field: &mut [u8], src: &[u8]) {
+    let n = src.len().min(field.len());
+    field[..n].copy_from_slice(&src[..n]);
+    field[n..].fill(0);
+}
+
 /// A network of the scan.
 pub struct ScanResult {
     pub ssid: CString,
@@ -982,5 +990,29 @@ pub(crate) mod api {
                 err_name(e)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_32_byte_ssid_and_a_64_digit_psk_fit() {
+        let ssid = b"0123456789abcdef0123456789ABCDEF";
+        let mut field = [0xffu8; 32];
+        fill(&mut field, ssid);
+        assert_eq!(&field, ssid);
+        let psk = [b'a'; 64];
+        let mut field = [0xffu8; 64];
+        fill(&mut field, &psk);
+        assert_eq!(field, psk);
+        // shorter: NUL-terminated; longer: cut to the field
+        let mut field = [0xffu8; 32];
+        fill(&mut field, b"home");
+        assert_eq!(&field[..5], b"home\0");
+        assert!(field[4..].iter().all(|&b| b == 0));
+        fill(&mut field, &[b'x'; 40]);
+        assert_eq!(field, [b'x'; 32]);
     }
 }
