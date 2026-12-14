@@ -152,7 +152,7 @@ pub fn validate_otp(req: &mut Request, force: bool) -> EspErr {
         totp.as_deref().map(CStr::to_bytes),
         clock::now() as i64,
         clock::is_time_synced(),
-        clock::now_ms(),
+        clock::rtc_ms(),
     );
     match auth {
         crate::security::otp::Auth::Ok => ESP_OK,

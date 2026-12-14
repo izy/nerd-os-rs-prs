@@ -224,10 +224,110 @@ impl RateLimit {
     }
 }
 
-static RATE_LIMIT: Mutex<RateLimit> = Mutex::new(RateLimit::new());
+impl RateLimit {
+    /// The state kept from before a restart. If the timer started over
+    /// since (its own retained memory reset, as after an update), a block
+    /// ends within 5 minutes and failures newer than now are dropped; the
+    /// rest stay newest first, with no gap (the fifth entry is the fifth
+    /// failure).
+    fn restored(mut self, now_ms: u64) -> Self {
+        self.block_until = self.block_until.min(now_ms + 300_000);
+        let mut kept = [0; 5];
+        let older = self.failures.iter().filter(|&&t| t != 0 && t <= now_ms);
+        for (k, &t) in kept.iter_mut().zip(older) {
+            *k = t;
+        }
+        self.failures = kept;
+        self
+    }
+}
 
-fn rate_limit() -> std::sync::MutexGuard<'static, RateLimit> {
-    RATE_LIMIT.lock().unwrap_or_else(|e| e.into_inner())
+/// The rate limit; None until it is taken over from before a restart.
+static RATE_LIMIT: Mutex<Option<RateLimit>> = Mutex::new(None);
+
+/// Runs `f` on the rate limit, which outlives a restart: the restart
+/// (`POST /api/system/restart`, no OTP on purpose) must not clear the
+/// failures. Its times are RTC timer ms (`clock::rtc_ms()`), which run on
+/// through a restart and do not move when the clock is set (SNTP).
+fn with_rate_limit<T>(now_ms: u64, f: impl FnOnce(&mut RateLimit) -> T) -> T {
+    let mut guard = RATE_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let rl = guard
+        .get_or_insert_with(|| saved::load().map_or_else(RateLimit::new, |rl| rl.restored(now_ms)));
+    let r = f(rl);
+    saved::store(rl);
+    r
+}
+
+/// The copy of the rate limit in RTC memory, which a restart keeps
+/// (`RTC_NOINIT_ATTR`); after power-on it holds noise, which the tag
+/// rejects. Only used under the [`RATE_LIMIT`] lock.
+mod saved {
+    use super::RateLimit;
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Saved {
+        failures: [u64; 5],
+        block_until: u64,
+        tag: u64,
+    }
+
+    /// FNV-1a over the words, seeded with a version
+    fn tag(failures: &[u64; 5], block_until: u64) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x6f74_705f_726c_0001;
+        for w in failures.iter().chain([&block_until]) {
+            for b in w.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[cfg_attr(target_os = "espidf", link_section = ".rtc_noinit.otp_rate_limit")]
+    static mut SAVED: Saved = Saved {
+        failures: [0; 5],
+        block_until: 0,
+        tag: 0,
+    };
+
+    pub fn load() -> Option<RateLimit> {
+        // SAFETY: under the RATE_LIMIT lock; every bit pattern is a valid
+        // Saved (volatile: the memory is not ours to assume at boot)
+        let s = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SAVED)) };
+        (s.tag == tag(&s.failures, s.block_until)).then_some(RateLimit {
+            failures: s.failures,
+            block_until: s.block_until,
+        })
+    }
+
+    pub fn store(rl: &RateLimit) {
+        let s = Saved {
+            failures: rl.failures,
+            block_until: rl.block_until,
+            tag: tag(&rl.failures, rl.block_until),
+        };
+        // SAFETY: under the RATE_LIMIT lock
+        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SAVED), s) };
+    }
+
+    /// Power-on: noise in the RTC memory.
+    #[cfg(test)]
+    pub fn clobber() {
+        // SAFETY: under the RATE_LIMIT lock (the tests hold TEST_LOCK)
+        let s = unsafe { &mut *core::ptr::addr_of_mut!(SAVED) };
+        s.tag = !tag(&s.failures, s.block_until);
+    }
+}
+
+/// Serializes the tests that use the rate limit.
+#[cfg(test)]
+pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// A power-on: no failures, in RAM or RTC memory.
+#[cfg(test)]
+pub fn power_on() {
+    *RATE_LIMIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    saved::clobber();
 }
 
 /// lwIP `ip4addr_aton()`: a, a.b, a.b.c or a.b.c.d, each part decimal, octal
@@ -379,11 +479,11 @@ pub(crate) mod api {
     use super::*;
 
     pub fn auth_rate_limit_blocked(now_ms: u64) -> bool {
-        rate_limit().blocked(now_ms)
+        with_rate_limit(now_ms, |rl| rl.blocked(now_ms))
     }
 
     pub fn auth_rate_limit_failure(now_ms: u64) -> bool {
-        rate_limit().record_failure(now_ms)
+        with_rate_limit(now_ms, |rl| rl.record_failure(now_ms))
     }
 }
 
@@ -471,6 +571,67 @@ mod tests {
         }
         assert!(!rl.record_failure(5000));
         assert!(rl.blocked(6000) && !rl.blocked(305_000));
+    }
+
+    /// A restart: the rate limit in RAM is gone, the copy in RTC memory not.
+    fn restart() {
+        *RATE_LIMIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn a_restart_does_not_clear_the_rate_limit() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use api::{auth_rate_limit_blocked as blocked, auth_rate_limit_failure as fail};
+        power_on();
+        // RTC timer ms
+        let t = 7_200_000u64;
+        for i in 0..4 {
+            assert!(fail(t + i));
+        }
+        restart();
+        // the fifth failure within the minute, after the restart
+        assert!(!fail(t + 4));
+        restart();
+        assert!(blocked(t + 10_000));
+        assert!(blocked(t + 300_003));
+        assert!(!blocked(t + 300_004));
+
+        // the timer started over: a block ends within 5 minutes
+        power_on();
+        let t = 3_600_000u64;
+        for i in 0..5 {
+            assert_eq!(fail(t + i), i < 4);
+        }
+        restart();
+        assert!(blocked(1_000));
+        assert!(blocked(300_999));
+        assert!(!blocked(301_000));
+        // and failures from before do not count
+        power_on();
+        for i in 0..4 {
+            assert!(fail(t + i * 61_000));
+        }
+        restart();
+        for i in 0..4 {
+            assert!(fail(1_000 + i));
+        }
+        assert!(!fail(1_004));
+        // failures both newer and older than now: those dropped leave no gap,
+        // five failures still make the block
+        power_on();
+        for i in 1..=4 {
+            assert!(fail(i * 10_000));
+        }
+        restart();
+        for i in 0..2 {
+            assert!(fail(25_000 + i));
+        }
+        assert!(!fail(25_002));
+
+        // power-on: the RTC memory holds noise, the rate limit starts over
+        assert!(blocked(25_010));
+        power_on();
+        assert!(!blocked(25_010));
     }
 
     #[test]

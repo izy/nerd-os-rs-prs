@@ -135,7 +135,7 @@ pub(crate) fn session(req: &mut Request) -> EspErr {
     // behind the rate limit
     let now = crate::clock::now() as i64;
     let synced = crate::clock::is_time_synced();
-    match crate::security::otp::login(totp.to_bytes(), now, synced, crate::clock::now_ms()) {
+    match crate::security::otp::login(totp.to_bytes(), now, synced, crate::clock::rtc_ms()) {
         crate::security::otp::Auth::Ok => {}
         crate::security::otp::Auth::Blocked => {
             return send_err(req, err::E401_UNAUTHORIZED, c"blocked for 5 minutes")

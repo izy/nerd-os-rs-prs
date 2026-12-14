@@ -81,6 +81,21 @@ pub fn now_ms() -> u64 {
     tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000
 }
 
+/// Milliseconds on the RTC timer: it runs on through a restart (not after a
+/// power-off), and setting the clock does not move it.
+pub fn rtc_ms() -> u64 {
+    #[cfg(target_os = "espidf")]
+    {
+        extern "C" {
+            fn esp_rtc_get_time_us() -> u64;
+        }
+        // SAFETY: takes no arguments, only reads the RTC timer
+        unsafe { esp_rtc_get_time_us() / 1000 }
+    }
+    #[cfg(not(target_os = "espidf"))]
+    now_ms()
+}
+
 /// Seconds since the epoch.
 pub fn now() -> u32 {
     (now_ms() / 1000) as u32

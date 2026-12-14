@@ -272,10 +272,11 @@ pub fn request(
     now_ms: u64,
 ) -> Auth {
     use crate::http::auth::api::{auth_rate_limit_blocked, auth_rate_limit_failure};
-    if auth_rate_limit_blocked(now_ms) {
+    let enabled = with(|o| o.enabled);
+    // without OTP a route that does not force it needs no code: no block
+    if (enabled || force) && auth_rate_limit_blocked(now_ms) {
         return Auth::Blocked;
     }
-    let enabled = with(|o| o.enabled);
     if check(
         enabled,
         force,
@@ -287,6 +288,11 @@ pub fn request(
         return Auth::Ok;
     }
     log!(Error, TAG, "totp validation failed");
+    // before SNTP has set the clock every code fails: not counted (a restart
+    // no longer clears the count)
+    if !time_synced {
+        return Auth::Failed;
+    }
     if !auth_rate_limit_failure(now_ms) {
         log!(Error, TAG, "too many OTP failures. Blocking ...");
     }
@@ -302,6 +308,9 @@ pub fn login(totp: &[u8], now: i64, time_synced: bool, now_ms: u64) -> Auth {
     }
     if validate(totp, now, time_synced) {
         return Auth::Ok;
+    }
+    if !time_synced {
+        return Auth::Failed;
     }
     if !auth_rate_limit_failure(now_ms) {
         log!(Error, TAG, "too many OTP failures. Blocking ...");
@@ -478,5 +487,66 @@ mod tests {
         assert!(verify(token.as_bytes(), now + 10));
         with(|o| o.enrollment = false);
         assert_eq!(start_enrollment("h", "m", "x"), Enrollment::Enabled);
+    }
+
+    #[test]
+    fn failed_codes_do_not_block_routes_that_need_none() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _r = crate::http::auth::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::http::auth::power_on();
+        with(|o| o.enabled = false);
+        let now = 1_794_900_000i64;
+        let now_ms = 7_200_000u64;
+        // five wrong codes for a forced route (PATCH /api/v2/otp)
+        for i in 0..5 {
+            let auth = request(true, None, Some(b"000000"), now, true, now_ms + i);
+            assert_eq!(auth, Auth::Failed);
+        }
+        assert_eq!(
+            request(true, None, Some(b"000000"), now, true, now_ms + 5),
+            Auth::Blocked
+        );
+        // OTP is off: settings, OTA and profiles need no code
+        assert_eq!(request(false, None, None, now, true, now_ms + 5), Auth::Ok);
+        // with OTP on they are blocked, until the block ends
+        with(|o| o.enabled = true);
+        assert_eq!(
+            request(false, None, None, now, true, now_ms + 300_003),
+            Auth::Blocked
+        );
+        assert_eq!(
+            request(false, None, None, now, true, now_ms + 300_004),
+            Auth::Failed
+        );
+        with(|o| o.enabled = false);
+    }
+
+    #[test]
+    fn codes_are_not_counted_before_the_clock_is_set() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _r = crate::http::auth::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::http::auth::power_on();
+        with(|o| o.enabled = true);
+        let (now, now_ms) = (1_794_900_000i64, 7_200_000u64);
+        for i in 0..6 {
+            assert_eq!(login(b"000000", now, false, now_ms + i), Auth::Failed);
+            let auth = request(false, None, Some(b"000000"), now, false, now_ms + i);
+            assert_eq!(auth, Auth::Failed);
+        }
+        // counted once it is
+        for i in 0..5 {
+            assert_eq!(login(b"000000", now, true, now_ms + 10 + i), Auth::Failed);
+        }
+        assert_eq!(login(b"000000", now, true, now_ms + 20), Auth::Blocked);
+        with(|o| o.enabled = false);
+        crate::http::auth::power_on();
     }
 }
