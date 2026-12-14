@@ -204,6 +204,18 @@ pub fn mark_last_block_seen() {
     crate::config::nvs::request_flush();
 }
 
+/// A network difficulty for the log: with a suffix (135T), below 1000 with
+/// decimals (an easy nbits: 0.000466, 4.66e-10).
+fn difficulty_str(d: f64) -> String {
+    if (1000.0..u64::MAX as f64).contains(&d) {
+        crate::util::suffix::suffix_string(d as u64, 3)
+    } else if d >= 0.001 {
+        format!("{d:.3}")
+    } else {
+        format!("{d:.2e}")
+    }
+}
+
 /// Two network difficulties from the same `nbits` (computed the same way).
 fn same_difficulty(a: f64, b: f64) -> bool {
     b > 0.0 && (a - b).abs() <= b * 1e-9
@@ -913,7 +925,7 @@ impl gbt_client::Hooks for GbtLoop<'_> {
                 job.nbits,
                 gbt_client::EXTRANONCE2_LEN as i32,
             );
-            c.m.note_job(pool as c_int, job.job_id.to_string().as_bytes());
+            c.m.note_job(pool as c_int, job.job_id.to_string().as_bytes(), job.nbits);
         }
         c.m.stats.with(|s| {
             s.set_network_difficulty(pool as i32, work.template.bits);
@@ -1058,7 +1070,11 @@ impl V2Hooks for V2Loop<'_> {
                     job.nbits,
                     extranonce_size as i32,
                 );
-                c.m.note_job(c.t.pool as c_int, job.job_id.to_string().as_bytes());
+                c.m.note_job(
+                    c.t.pool as c_int,
+                    job.job_id.to_string().as_bytes(),
+                    job.nbits,
+                );
             }
         }
         crate::mining::jobs::sv2_extended(
@@ -1150,7 +1166,7 @@ impl V1Hooks for DispatchCtx<'_> {
         );
         self.m.apply_verify_outcome(self.cfg, pool, &o);
         if !o.parse_failed {
-            self.m.note_job(pool, &n.job_id);
+            self.m.note_job(pool, &n.job_id, n.target);
         }
     }
 }
@@ -1655,7 +1671,7 @@ impl Manager {
 
     /// After a new job's coinbase was decoded: whether it belongs to the
     /// chain the pool mostly mines (`pool/chain_guard.rs`).
-    fn note_job(&self, pool: c_int, job_id: &[u8]) {
+    fn note_job(&self, pool: c_int, job_id: &[u8], nbits: u32) {
         let height = self.coinbase_info(pool).result.block_height;
         let Some(t) = self.task((pool & 1) as usize) else {
             return;
@@ -1663,14 +1679,23 @@ impl Manager {
         if height == 0 {
             return;
         }
+        // testnet's minimum difficulty jobs are the pool's chain's
+        let test_network = {
+            let c = lock(&t.config);
+            core::str::from_utf8(cb::user_address(c.user.as_bytes()))
+                .is_ok_and(crate::pool::gbt::is_test_network)
+        };
         let mut g = lock(&t.chain);
-        if !g.on_job(job_id, height) {
+        g.set_test_network(test_network);
+        if !g.on_job(job_id, height, nbits) {
             log!(
                 Info,
                 t.tag,
-                "job {} is at height {height}, the pool mostly mines at {}: another chain's job",
+                "job {} is at height {height}, network difficulty {}; the pool mostly mines at {}, {}: another chain's job",
                 String::from_utf8_lossy(job_id),
-                g.median().unwrap_or(0)
+                difficulty_str(crate::pool::coinbase::network_difficulty(nbits)),
+                g.median().unwrap_or(0),
+                difficulty_str(g.reference_difficulty().unwrap_or(0.0))
             );
         }
     }
@@ -1690,13 +1715,14 @@ impl Manager {
             let foreign = self
                 .task((pool & 1) as usize)
                 .and_then(|t| lock(&t.chain).foreign(job_id));
-            if let Some(height) = foreign {
+            if let Some((height, nbits)) = foreign {
                 log!(
                     Warn,
                     TAG,
-                    "share of difficulty {} on job {} of another chain (height {height}): not counted as a block",
+                    "share of difficulty {} on job {} of another chain (height {height}, network difficulty {}): not counted as a block",
                     crate::util::cutil::fixed(diff, 0),
-                    String::from_utf8_lossy(job_id)
+                    String::from_utf8_lossy(job_id),
+                    difficulty_str(crate::pool::coinbase::network_difficulty(nbits))
                 );
                 return;
             }
@@ -2306,6 +2332,123 @@ mod tests {
         let info = m.coinbase_info(0);
         assert_eq!((info.check_count, info.fail_count), (1, 1));
         assert_eq!(info.result.block_height, 925_000);
+    }
+
+    #[test]
+    fn a_share_on_a_job_far_easier_than_the_pools_chain_is_no_block() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // a mainnet block's nbits, and regtest's
+        const NBITS: u32 = 0x1702_1673;
+        const EASY: u32 = 0x207f_ffff;
+        let m = manager(false);
+        let t = m.task(0).unwrap();
+        {
+            let mut g = lock(&t.chain);
+            for n in 0..10u32 {
+                g.on_job(n.to_string().as_bytes(), 978_600, NBITS);
+            }
+            g.on_job(b"easy", 978_601, EASY);
+        }
+        // the share beats the job's nbits, at the chain's height
+        m.check_found_block(0, 1e6, EASY, b"easy");
+        assert_eq!(m.found_blocks(), 0);
+        assert_eq!(config::get_u64(b"totalblocks", 0), 0);
+    }
+
+    #[test]
+    fn a_minimum_difficulty_job_is_a_testnet_block_for_a_testnet_user_only() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // a mainnet block's nbits; testnet's minimum difficulty (1)
+        const NBITS: u32 = 0x1702_1673;
+        const MIN: u32 = 0x1d00_ffff;
+        let m = manager(false);
+        let t = m.task(0).unwrap();
+        {
+            let mut g = lock(&t.chain);
+            for n in 0..10u32 {
+                g.on_job(n.to_string().as_bytes(), 978_600, NBITS);
+            }
+        }
+        // a decoded coinbase at `height` (BIP 34, 3 bytes), one output
+        let coinbase = |height: u32| {
+            let h = crate::util::cutil::to_hex(&height.to_le_bytes()[..3]);
+            let c1 = format!("01000000{}{}ffffffff0803{h}", "01", "00".repeat(32));
+            let c2 = format!(
+                "ffffffff0100f2052a01000000160014{}00000000",
+                "11".repeat(20)
+            );
+            let vc = VerifyConfig {
+                mode: 0,
+                max_fee: 30,
+                force: false,
+            };
+            m.coinbase.process_v2(
+                0,
+                c1.as_bytes(),
+                c2.as_bytes(),
+                0x2000_0000,
+                MIN,
+                (b"", 4),
+                None,
+                vc,
+            );
+            assert_eq!(m.coinbase_info(0).result.block_height, height);
+        };
+        coinbase(978_601);
+        let found = |user: &CStr, id: &[u8]| {
+            lock(&t.config).user = user.into();
+            m.note_job(0, id, MIN);
+            // a share at the pool's difficulty beats difficulty 1
+            m.check_found_block(0, 512.0, MIN, id);
+            m.found_blocks()
+        };
+        // a mainnet user: another chain's job
+        let mainnet = c"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4.nq";
+        assert_eq!(found(mainnet, b"min1"), 0);
+        // testnet (with a worker), regtest and Base58 testnet users:
+        // testnet's block at the minimum
+        let tb1 = c"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7.nq";
+        assert_eq!(found(tb1, b"min2"), 1);
+        assert_eq!(
+            found(c"bcrt1qfqpfh2ezuuv9ak5qjp6tepxavlem77xszsj5zs", b"min3"),
+            2
+        );
+        assert_eq!(found(c"mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn.w", b"min4"), 3);
+        // no more blocks: names that only look like testnet addresses (a
+        // prefix, broken checksums), mainnet Base58 users, mainnet again
+        for (n, user) in [
+            c"tb1nerd.nq",
+            c"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k6.nq",
+            c"mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfm.w",
+            c"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa.w",
+            c"3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            mainnet,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("none{n}");
+            assert_eq!(found(user, id.as_bytes()), 3, "{user:?}");
+        }
+        // a testnet user, but a job far from the chain's height: another
+        // chain's all the same
+        coinbase(930_000);
+        assert_eq!(found(tb1, b"far"), 3);
+        // the counted blocks wrote these
+        for key in [
+            b"totalblocks".as_slice(),
+            LAST_BLOCK_HEIGHT,
+            LAST_BLOCK_TIME,
+            LAST_BLOCK_POOL,
+            LAST_BLOCK_DIFF,
+            LAST_BLOCK_SEEN,
+        ] {
+            config::set(key, Json::Null);
+        }
     }
 
     #[test]

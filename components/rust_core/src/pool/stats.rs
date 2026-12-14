@@ -165,10 +165,12 @@ impl PoolStats {
         }
     }
 
-    /// A nonce above the network difficulty is a block.
+    /// A nonce above the network difficulty is a block (none for nbits
+    /// whose difficulty is NaN).
     pub fn found_block(&mut self, difficulty: f64, nbits: u32) -> Event {
         let network = network_difficulty(nbits);
-        if difficulty <= network {
+        // (NaN on either side: none)
+        if difficulty.partial_cmp(&network) != Some(std::cmp::Ordering::Greater) {
             return Event::default();
         }
         self.s.found_blocks += 1;
@@ -498,6 +500,10 @@ mod tests {
         );
         p.reset_all_time();
         assert_eq!((p.stats().total_best, p.stats().total_found_blocks), (0, 0));
+        // nbits whose difficulty is NaN (mantissa 0, huge exponent): no
+        // share is a block
+        assert!(network_difficulty(0x8300_0000).is_nan());
+        assert!(!p.found_block(1e20, 0x8300_0000).found_block);
         // NaN and huge values saturate
         assert_eq!(p.best_diff(0, f64::NAN, NBITS), Event::default());
         assert_eq!(p.best_diff(0, 1e300, NBITS).total_best, u64::MAX);

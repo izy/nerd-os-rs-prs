@@ -49,6 +49,20 @@ pub fn payout_script(addr: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether `addr` is an address of a test network: SegWit for testnet or
+/// signet (`tb1`) or regtest (`bcrt1`), or Base58Check (checksum verified)
+/// P2PKH or P2SH of the test networks (`m`/`n`, `2`).
+pub fn is_test_network(addr: &str) -> bool {
+    if let Ok((hrp, ..)) = bech32::segwit::decode(addr) {
+        return [bech32::hrp::TB, bech32::hrp::BCRT].contains(&hrp);
+    }
+    bs58::decode(addr)
+        .into_vec()
+        .ok()
+        .filter(|r| r.len() == 25 && r[21..] == sha256d(&r[..21])[..4])
+        .is_some_and(|r| matches!(r[0], 0x6f | 0xc4))
+}
+
 /// The parts of a template that a block is built from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Template {
@@ -622,6 +636,29 @@ mod tests {
             None
         );
         assert_eq!(payout_script(""), None);
+    }
+
+    #[test]
+    fn test_network_addresses() {
+        for a in [
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+            "bcrt1qfqpfh2ezuuv9ak5qjp6tepxavlem77xszsj5zs",
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        ] {
+            assert!(is_test_network(a), "{a}");
+        }
+        for a in [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            // a broken checksum, an account name, nothing
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfm",
+            "nerdminer",
+            "",
+        ] {
+            assert!(!is_test_network(a), "{a}");
+        }
     }
 
     #[test]
