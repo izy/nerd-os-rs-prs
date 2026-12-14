@@ -7,6 +7,7 @@ use crate::idf::idf_const;
 use core::ffi::c_char;
 use core::ffi::{c_int, c_void, CStr};
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -162,6 +163,17 @@ impl Replies {
 /// callback after `esp_ping_stop()` / `esp_ping_delete_session()` returned.
 static REPLIES: [Mutex<Replies>; 2] = [Mutex::new(Replies::new()), Mutex::new(Replies::new())];
 
+/// Per pool: the last session's task has not ended its pings yet.
+///
+/// `esp_ping_stop()` and `esp_ping_delete_session()` only set flags, which
+/// the session's task reads between pings. Its raw ICMP socket receives
+/// every ICMP packet, and each one that is not the awaited reply restarts
+/// the receive timeout: with a packet a second or more (someone pinging the
+/// miner) and a reply missing, the task stays in that receive for as long
+/// as the traffic lasts. A new session every round would leave a task and a
+/// socket behind each time, until the sockets run out (stratum, HTTP).
+static LIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
 fn tag(pool: usize) -> &'static CStr {
     if pool == 1 {
         c"ping task (sec)"
@@ -226,6 +238,12 @@ unsafe extern "C" fn on_success(hdl: *mut c_void, args: *mut c_void) {
     crate::stack_monitor::check_current("ping");
 }
 
+/// `on_ping_end`: the session's pings are over (its task ends within a
+/// second of `esp_ping_delete_session()`); `args` is the pool index.
+unsafe extern "C" fn on_end(_: *mut c_void, args: *mut c_void) {
+    LIVE[args as usize & 1].store(false, Ordering::Release);
+}
+
 fn sleep_ms(ms: u32) {
     std::thread::sleep(Duration::from_millis(ms as u64));
 }
@@ -239,6 +257,16 @@ pub fn perform(pool: usize, ip: &str, host: &str) -> Round {
         min_rtt_ms: 1e6,
         ..Default::default()
     };
+    // no second session while the last one runs (see LIVE)
+    if LIVE[pool].load(Ordering::Acquire) {
+        log!(
+            Warn,
+            tag,
+            "last ping session still running (ICMP traffic), round skipped"
+        );
+        result.skipped = true;
+        return result;
+    }
 
     let mut target = IpAddr::default();
     let Ok(cip) = CString::new(ip) else {
@@ -276,7 +304,7 @@ pub fn perform(pool: usize, ip: &str, host: &str) -> Round {
         cb_args: pool as *mut c_void,
         on_ping_success: Some(on_success),
         on_ping_timeout: None,
-        on_ping_end: None,
+        on_ping_end: Some(on_end),
     };
 
     let mut hdl: *mut c_void = core::ptr::null_mut();
@@ -294,8 +322,12 @@ pub fn perform(pool: usize, ip: &str, host: &str) -> Round {
             }
             return result;
         }
+        // before the start: on_end may come at once
+        LIVE[pool].store(true, Ordering::Release);
         if sys::esp_ping_start(hdl) != ESP_OK {
             log!(Error, tag, "Error starting ping session");
+            // not started: its task ends without on_end
+            LIVE[pool].store(false, Ordering::Release);
             sys::esp_ping_delete_session(hdl);
             return result;
         }
@@ -329,4 +361,23 @@ pub fn perform(pool: usize, ip: &str, host: &str) -> Round {
         result.max_rtt_ms = s.max_rtt;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_new_session_while_the_last_one_runs() {
+        // the last session did not end its pings (a receive kept busy)
+        LIVE[1].store(true, Ordering::Release);
+        assert!(perform(1, "10.0.0.1", "pool").skipped);
+        assert!(perform(1, "10.0.0.1", "pool").skipped);
+        // now it did
+        // SAFETY: on_end only reads the pool index from `args`
+        unsafe { on_end(core::ptr::null_mut(), 1 as *mut c_void) };
+        // a round again (the host stubs create no session)
+        assert!(!perform(1, "10.0.0.1", "pool").skipped);
+        assert!(!LIVE[1].load(Ordering::Acquire));
+    }
 }

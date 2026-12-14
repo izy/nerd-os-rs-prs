@@ -76,6 +76,8 @@ pub struct Round {
     pub avg_rtt_ms: f64,
     pub min_rtt_ms: f64,
     pub max_rtt_ms: f64,
+    /// not pinged: the last round's session still runs (`ping_session`)
+    pub skipped: bool,
 }
 
 /// What the ping loop needs from the firmware.
@@ -102,6 +104,10 @@ pub fn round(pool: c_int, env: &mut impl Env) {
     };
     // no lock while pinging
     let r = env.ping(&ip, &host);
+    if r.skipped {
+        // nothing sent: the statistics stay as they are
+        return;
+    }
     let loss = with(pool, |s| {
         if r.success {
             s.last_rtt_ms = r.avg_rtt_ms;
@@ -193,6 +199,7 @@ mod tests {
         replies: u16,
         lines: Vec<String>,
         resolved: bool,
+        skipped: bool,
     }
 
     impl Env for Fake {
@@ -217,6 +224,7 @@ mod tests {
                 avg_rtt_ms: 41.5,
                 min_rtt_ms: 40.0,
                 max_rtt_ms: 43.0,
+                skipped: self.skipped,
             }
         }
         fn log(&mut self, line: &str) {
@@ -231,6 +239,7 @@ mod tests {
             replies: 6,
             lines: Vec::new(),
             resolved: true,
+            skipped: false,
         };
         round(1, &mut env);
         assert_eq!(
@@ -251,6 +260,14 @@ mod tests {
         assert_eq!(env.lines.len(), 3);
         assert_eq!(api::ping_last_rtt(1), 41.5);
         assert!((api::ping_recent_loss(1) - 8.0 / 14.0).abs() < 1e-9);
+
+        // a skipped round (the last session still runs) is not one
+        env.skipped = true;
+        env.lines.clear();
+        round(1, &mut env);
+        assert!(env.lines.is_empty());
+        assert!((api::ping_recent_loss(1) - 8.0 / 14.0).abs() < 1e-9);
+        env.skipped = false;
 
         reset(1);
         assert_eq!(api::ping_last_rtt(1), 0.0);
