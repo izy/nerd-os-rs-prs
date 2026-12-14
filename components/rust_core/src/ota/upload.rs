@@ -5,6 +5,8 @@
 //! `http/ota.rs`; both write under the hardware lock, the firmware upload
 //! with the board shut down (I2C traffic during flash writes upset the
 //! PID), and a failed firmware upload restarts the device to mine again.
+//! A failed web UI upload leaves the recovery page in place of the web UI
+//! (`http/files.rs`), to upload again from.
 
 use crate::idf::idf_const;
 use core::ffi::{c_int, c_void, CStr};
@@ -234,25 +236,61 @@ pub fn www_update(req: &mut Request) -> EspErr {
     let Some(mut buf) = Buf::new() else {
         return send_err(req, err::E500_INTERNAL_SERVER_ERROR, c"Out of memory");
     };
-    {
+    let erase = || {
         let _g = PmLock::new();
         log!(Info, TAG, "erasing www partition ...");
         // SAFETY: a partition entry and its size
-        if unsafe { sys::esp_partition_erase_range(p, 0, size) } != ESP_OK {
-            return send_err(req, err::E500_INTERNAL_SERVER_ERROR, c"Erase Error");
+        let ok = unsafe { sys::esp_partition_erase_range(p, 0, size) } == ESP_OK;
+        if ok {
+            log!(Info, TAG, "erasing done");
         }
-        log!(Info, TAG, "erasing done");
-    }
-    let mut up = Upload {
-        req,
-        target: Target::Www(p),
+        ok
     };
-    if let Err(e) = receive_upload(&mut up, content_len, size, buf.slice()) {
-        upload_error(req, e);
-        return ESP_FAIL;
+    let receive = |req: &mut Request| {
+        let mut up = Upload {
+            req,
+            target: Target::Www(p),
+        };
+        receive_upload(&mut up, content_len, size, buf.slice())
+    };
+    match replace_www(&mut *req, erase, receive) {
+        Ok(()) => {
+            req.send(b"WWW update complete\n");
+            ESP_OK
+        }
+        Err(e) => {
+            log!(
+                Error,
+                TAG,
+                "Web UI upload failed: the recovery page is served until an upload succeeds"
+            );
+            match e {
+                None => send_err(req, err::E500_INTERNAL_SERVER_ERROR, c"Erase Error"),
+                Some(e) => upload_error(req, e),
+            };
+            ESP_FAIL
+        }
     }
-    req.send(b"WWW update complete\n");
-    ESP_OK
+}
+
+/// Erases the web UI partition and writes the upload into it. From the
+/// erase until an upload is written whole its files are gone, and the
+/// server serves the recovery page instead: before, a failed or
+/// interrupted upload left a broken web UI (and, the filesystem still
+/// mounted, no recovery mode) until a restart. The error: None for a
+/// failed erase.
+fn replace_www<R>(
+    req: R,
+    erase: impl FnOnce() -> bool,
+    receive: impl FnOnce(R) -> Result<(), UploadError>,
+) -> Result<(), Option<UploadError>> {
+    crate::http::files::set_ui_gone(true);
+    if !erase() {
+        return Err(None);
+    }
+    receive(req).map_err(Some)?;
+    crate::http::files::set_ui_gone(false);
+    Ok(())
 }
 
 /// `POST /api/system/OTA`
@@ -335,6 +373,67 @@ pub fn firmware_update(req: &mut Request) -> EspErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a file GET of `uri` sends (the host's httpd records it).
+    fn get(uri: &str) -> Vec<u8> {
+        use crate::idf::httpd::{testing, Req};
+        // SAFETY: all zeros is a valid host request (null pointers, None,
+        // false, an empty URI)
+        let mut raw: Req = unsafe { core::mem::zeroed() };
+        for (d, s) in raw.uri.iter_mut().zip(uri.bytes()) {
+            *d = s as core::ffi::c_char;
+        }
+        testing::take_sent();
+        // SAFETY: the request lives through the call
+        let mut req = unsafe { Request::from_raw(&mut raw) };
+        crate::http::files::file_handler(&mut req);
+        drop(req);
+        testing::take_sent()
+    }
+
+    #[test]
+    fn the_recovery_page_stands_in_for_a_web_ui_not_written_whole() {
+        use crate::http::files::{set_ui_gone, ui_gone};
+        use crate::http::server::RECOVERY_PAGE;
+        // (a page the host does not have: the portal redirect)
+        const PAGE: &str = "/no-such-page.html";
+        const REDIRECT: &[u8] = b"Redirect to the captive portal";
+        let receive = |r: Result<(), UploadError>| {
+            move |()| {
+                // the files are gone during the upload
+                assert!(ui_gone());
+                assert_eq!(get(PAGE), RECOVERY_PAGE);
+                r
+            }
+        };
+        assert_eq!(get(PAGE), REDIRECT);
+        assert_eq!(replace_www((), || true, receive(Ok(()))), Ok(()));
+        assert!(!ui_gone());
+        assert_eq!(get(PAGE), REDIRECT);
+        // an interrupted upload, a failed write or erase: the recovery
+        // page for every file
+        let e = UploadError::Receive;
+        assert_eq!(replace_www((), || true, receive(Err(e))), Err(Some(e)));
+        assert!(ui_gone());
+        assert_eq!(get(PAGE), RECOVERY_PAGE);
+        assert_eq!(get("/assets/main.js"), RECOVERY_PAGE);
+        set_ui_gone(false);
+        let e = UploadError::Write;
+        assert_eq!(replace_www((), || true, receive(Err(e))), Err(Some(e)));
+        assert!(ui_gone());
+        set_ui_gone(false);
+        let erase = || {
+            assert!(ui_gone());
+            false
+        };
+        assert_eq!(replace_www((), erase, receive(Ok(()))), Err(None));
+        assert!(ui_gone());
+        assert_eq!(get(PAGE), RECOVERY_PAGE);
+        // uploaded again: the files are served again
+        assert_eq!(replace_www((), || true, receive(Ok(()))), Ok(()));
+        assert!(!ui_gone());
+        assert_eq!(get(PAGE), REDIRECT);
+    }
 
     #[test]
     fn empty_and_oversized_uploads_are_refused() {

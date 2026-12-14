@@ -30,7 +30,7 @@ static SCRATCH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static WITH_SCRATCH: u8 = 0;
 
 /// The page served in recovery mode (the web UI could not be mounted).
-static RECOVERY_PAGE: &[u8] = include_bytes!("recovery_page.html");
+pub(crate) static RECOVERY_PAGE: &[u8] = include_bytes!("recovery_page.html");
 
 /// The server handle (the web socket code sends with it).
 pub static HTTP_SERVER: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -216,7 +216,7 @@ pub fn send_json(req: &mut Request, json: &[u8]) -> EspErr {
 // ---------------------------------------------------------------------------
 // the server
 
-fn recovery_handler(req: &mut Request) -> EspErr {
+pub(crate) fn recovery_handler(req: &mut Request) -> EspErr {
     req.set_type(c"text/html; charset=UTF-8");
     req.send(RECOVERY_PAGE);
     ESP_OK
@@ -449,9 +449,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovery_page_is_the_former_one() {
-        assert_eq!(RECOVERY_PAGE.len(), 2967);
+    fn recovery_page_is_the_former_one_with_an_otp_field() {
+        assert_eq!(RECOVERY_PAGE.len(), 3283);
         assert!(RECOVERY_PAGE.starts_with(b"<html><meta charset=\"UTF-8\">"));
         assert!(RECOVERY_PAGE.ends_with(b"</html>"));
+        // the upload needs OTP unless the device started in recovery mode
+        let page = String::from_utf8_lossy(RECOVERY_PAGE);
+        assert!(page.contains("<input type=\"text\" id=\"totp\""));
+        assert!(page.contains("upload_xhr.setRequestHeader('X-TOTP', totp);"));
     }
 }

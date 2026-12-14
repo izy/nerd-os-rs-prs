@@ -351,6 +351,22 @@ mod sys {
     }
 }
 
+/// Host tests: what the handlers sent with `httpd_resp_send()` (on this
+/// thread).
+#[cfg(all(test, not(target_os = "espidf")))]
+pub(crate) mod testing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(super) static SENT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The bytes sent since the last call.
+    pub fn take_sent() -> Vec<u8> {
+        SENT.with(|s| s.take())
+    }
+}
+
 #[cfg(not(target_os = "espidf"))]
 #[allow(clippy::missing_safety_doc)]
 mod sys {
@@ -376,7 +392,14 @@ mod sys {
     ) -> bool {
         false
     }
-    pub unsafe fn httpd_resp_send(_: *mut Req, _: *const c_char, _: isize) -> EspErr {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub unsafe fn httpd_resp_send(_: *mut Req, buf: *const c_char, len: isize) -> EspErr {
+        #[cfg(test)]
+        if !buf.is_null() && len >= 0 {
+            // SAFETY: the caller's buffer of `len` bytes
+            let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len as usize) };
+            super::testing::SENT.with(|s| s.borrow_mut().extend_from_slice(data));
+        }
         ESP_FAIL
     }
     pub unsafe fn httpd_resp_send_chunk(_: *mut Req, _: *const c_char, _: isize) -> EspErr {

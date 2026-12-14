@@ -2,12 +2,14 @@
 //! the SPIFFS partition (`init_fs()`; a failure means recovery mode) and
 //! serves its gzipped files with the type and cache policy of
 //! `http/file.rs`; a missing page redirects to the portal, a missing asset
-//! is a 404.
+//! is a 404. While a web UI upload has not been written whole, every file
+//! request gets the recovery page.
 
 use crate::idf::idf_const;
 use core::ffi::CStr;
 use std::ffi::CString;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::idf::httpd::{err, Request};
 use crate::idf::{EspErr, ESP_FAIL, ESP_OK};
@@ -106,8 +108,28 @@ fn open(path: &[u8]) -> std::io::Result<std::fs::File> {
     std::fs::File::open(std::ffi::OsStr::from_bytes(path))
 }
 
+/// The web UI partition was erased for an upload not written whole (yet):
+/// its files are gone.
+static UI_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the web UI files are gone (an upload since the erase not
+/// written whole).
+pub fn ui_gone() -> bool {
+    UI_GONE.load(Ordering::Acquire)
+}
+
+/// From the erase of the web UI partition (true) until an upload is written
+/// whole (false).
+pub fn set_ui_gone(gone: bool) {
+    UI_GONE.store(gone, Ordering::Release);
+}
+
 /// `rest_common_get_handler()`: the file of the request.
 pub fn file_handler(req: &mut Request) -> EspErr {
+    if ui_gone() {
+        // the upload can be repeated from there, without a restart
+        return crate::http::server::recovery_handler(req);
+    }
     // the base path of the server context is "" (it stays zeroed)
     let uri: CString = req.uri().into();
     let Some(f) =
