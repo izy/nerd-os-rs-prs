@@ -240,7 +240,8 @@ impl V1 {
 
     fn is_valid(&self) -> bool {
         // a job needs both the notify and the extranonce1 from the subscribe
-        // result; after invalidate() a notify can arrive without one
+        // result; after invalidate() a notify can arrive without one (it is
+        // dropped when the extranonce comes)
         self.ntime != 0
             && self.extranonce.is_some()
             && self.job_id.is_some()
@@ -561,10 +562,18 @@ pub fn v1_set_version_mask(pool: c_int, mask: u32) {
     with_pool(pool, |w| w.v1().version_mask = mask);
 }
 
-/// The subscribe result's extranonce.
+/// The subscribe result's extranonce. If it differs from the one stored, the
+/// session's work starts with the next notify: a notify that came before it
+/// is dropped, as the coinbase verification checked it with no or an old
+/// extranonce, not this one. A `mining.set_extranonce` that came before it
+/// (also in the last session) no longer applies.
 pub fn v1_set_extranonce(pool: c_int, extranonce: Option<&[u8]>, extranonce2_len: i32) {
     with_pool(pool, |w| {
         let v1 = w.v1();
+        if v1.extranonce.as_deref() != extranonce || v1.extranonce2_len != extranonce2_len {
+            v1.invalidate();
+        }
+        v1.next_extranonce = None;
         v1.extranonce = extranonce.map(<[u8]>::to_vec);
         v1.extranonce2_len = extranonce2_len;
     });
@@ -792,10 +801,10 @@ mod tests {
         let _s = serial();
         let (id, cb1, cb2) = (b"1d2e", b"0100", b"ffff");
         let n = notify(id, cb1, cb2);
-        v1_notify(0, &n, false);
+        v1_set_extranonce(0, Some(b"aabbccdd"), 4);
         assert!(build(0, 0, false, |d| d).is_none());
 
-        v1_set_extranonce(0, Some(b"aabbccdd"), 4);
+        v1_notify(0, &n, false);
         // set_difficulty applies with the next notify
         assert!(v1_set_difficulty(0, 4096));
         assert!(!v1_set_difficulty(0, 4096));
@@ -813,6 +822,24 @@ mod tests {
     }
 
     #[test]
+    fn a_notify_before_the_subscribe_result_is_not_mined() {
+        let _s = serial();
+        let n = notify(b"1", b"01", b"02");
+        v1_notify(0, &n, false);
+        assert!(build(0, 0, false, |d| d).is_none());
+        // its coinbase was not verified with this extranonce
+        v1_set_extranonce(0, Some(b"aa"), 2);
+        assert!(build(0, 0, false, |d| d).is_none());
+        v1_notify(0, &n, false);
+        assert!(build(0, 0, false, |d| d).is_some());
+        // the same extranonce again: the job stays, a new one drops it
+        v1_set_extranonce(0, Some(b"aa"), 2);
+        assert!(build(0, 0, false, |d| d).is_some());
+        v1_set_extranonce(0, Some(b"aa"), 4);
+        assert!(build(0, 0, false, |d| d).is_none());
+    }
+
+    #[test]
     fn v1_next_extranonce_waits_for_the_notify() {
         let _s = serial();
         let (id, cb1, cb2) = (b"1", b"01", b"02");
@@ -821,6 +848,14 @@ mod tests {
         v1_notify(1, &n, false);
         v1_set_next_extranonce(1, Some(b"bb"), 3);
         assert_eq!(take(build(1, 1, false, |d| d)).3, "0001");
+        v1_notify(1, &n, false);
+        assert_eq!(take(build(1, 1, false, |d| d)).3, "000001");
+
+        // a switch before the subscribe result (left from the last session)
+        // is void, also when the result repeats the extranonce: the
+        // coinbase verification has the result's
+        v1_set_next_extranonce(1, Some(b"cc"), 2);
+        v1_set_extranonce(1, Some(b"bb"), 3);
         v1_notify(1, &n, false);
         assert_eq!(take(build(1, 1, false, |d| d)).3, "000001");
     }

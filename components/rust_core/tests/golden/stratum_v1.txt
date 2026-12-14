@@ -1,7 +1,7 @@
 # Golden outputs (the former C/C++ code), see tests/golden/mod.rs
 === lenient_syntax_matches_reference
 count 42448
-sha256 def4e79aaf53d51e24aadeb36117c66f1fa85dc1cd2340b29fd0752bf25b8610
+sha256 5c03a48e12a146b8164dcdc765bdfe6eca21c6a3a3e0e7006c4fa25013ec09f5
 --- sample 0
 | 0 ok=false method=0 id=-1 en2_len=0 en=None abandon=0 diff=0 mask=0x0 success=false
 --- sample 1
@@ -9,7 +9,7 @@ sha256 def4e79aaf53d51e24aadeb36117c66f1fa85dc1cd2340b29fd0752bf25b8610
 --- sample 2
 | 3 ok=false method=7 id=2 en2_len=0 en=None abandon=0 diff=0 mask=0x0 success=false
 --- sample 3
-| 4 ok=true method=1 id=-1 en2_len=0 en=None abandon=1 diff=0 mask=0x0 success=false notify: job=Some("D1f86d") prev=[90, 98, fd, b2, ce, e5, eb, a3, c6, da, 59, e0, c1, 4e, ce, cc, 3b, f7, db, e0, 09, bf, ff, b4, ad, b2, 72, 13, d1, 4b, 8b, 59] cb1=Some("2") cb2=Some("D75BEc42cFC9FD7926d8d8f") merkle=[[9a, 4a, c9, e5, 8d, d6, dc, fb, 97, 1e, b4, 4f, bc, ba, 4b, 8d, f3, e9, fe, 4c, cf, ac, e6, ce, 5d, 5e, b3, db, 9d, c6, e4, 50], [b0, 3a, ad, 92, df, 9e, dd, 9a, 6f, 5d, a5, 7f, bc, cd, 2d, 20, 1d, 4f, 5e, ee, e3, bb, 0c, f6, c3, e3, ea, 50, bb, dd, 58, 90], [57, f3, e2, be, eb, 97, f6, e9, ed, df, ac, 6f, e9, 83, 91, cd, 5f, 9c, 6d, a7, da, d0, 6d, 9f, 34, 5b, a3, f3, 3b, bf, a2, fb], [f8, f8, 17, 03, 42, df, f0, da, 28, 88, 55, e0, d7, b1, 9f, 3f, b6, d3, 8e, fd, 9c, dc, fe, ad, 5b, 9e, ec, d0, ed, 45, bf, f4], [a3, d2, 6d, 65, db, b6, 47, f9, a1, 1f, a3, a0, 3b, 49, fb, ea, dd, 53, bf, fd, 2f, d9, 9f, 82, c1, ef, cf, ba, e9, 15, 36, e0], [5a, cc, 3b, bb, 1a, 4c, b1, 4b, 13, 1f, af, 5c, b7, fb, fc, fd, 1a, eb, d7, cc, fd, ed, 61, ae, 21, c4, 9d, c3, cf, 05, 7a, 6a]] version=0x6c311ade nbits=0x683727b8 ntime=0x2b2e373a
+| 4 ok=false method=1 id=-1 en2_len=0 en=None abandon=0 diff=0 mask=0x0 success=false
 --- sample 4
 | 5 ok=false method=0 id=-1 en2_len=0 en=None abandon=0 diff=0 mask=0x0 success=false
 --- sample 5
@@ -76,7 +76,7 @@ sha256 5b09ebd9a26ad241316fd48a1f17021b095bbbf380c8370647592af7e4df4922
 | <end>
 === parse_matches_reference
 count 100000
-sha256 c82d61b7d20ad868677f3251872f3baab2f028921679ace46bf8202a27ca6156
+sha256 ac18b23dced376c4fc737d0e9b215249d2b3469ed60f635e01122a5483a67e19
 --- sample 0
 | 0 ok=false method=8 id=1 en2_len=0 en=None abandon=0 diff=0 mask=0x0 success=false
 --- sample 1

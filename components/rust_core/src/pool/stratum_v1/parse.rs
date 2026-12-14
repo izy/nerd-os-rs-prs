@@ -3,7 +3,7 @@
 use super::session::Request;
 use super::*;
 use crate::util::ajson::{self, Json};
-use crate::util::cutil::{hex2bin, strtoul32_hex, until_nul};
+use crate::util::cutil::{hex2bin, is_hex, strtoul32_hex, until_nul};
 
 /// Whether `line` is one JSON value as ArduinoJson reads it (the former
 /// `deserializeJson()` check of the connection loop).
@@ -82,6 +82,11 @@ fn parse_notify(params: &Json, message: &mut Message) -> bool {
     else {
         return false;
     };
+    // the coinbase verification decodes the parts one by one, the job joins
+    // them first: odd lengths would make both see different transactions
+    if !is_hex(until_nul(coinbase_1)) || !is_hex(until_nul(coinbase_2)) {
+        return false;
+    }
     let merkle = params.at(4);
     let n_merkle = merkle.len();
     if n_merkle > MAX_MERKLE_BRANCHES {
@@ -121,7 +126,7 @@ fn set_extranonce(extranonce: &Json, extranonce2_len: &Json, message: &mut Messa
     let Some(extranonce) = extranonce.as_cstr() else {
         return false;
     };
-    if !EXTRANONCE2_LEN.contains(&message.extranonce_2_len) {
+    if !EXTRANONCE2_LEN.contains(&message.extranonce_2_len) || !is_hex(until_nul(extranonce)) {
         return false;
     }
     message.extranonce_str = Some(until_nul(extranonce).to_vec());
@@ -227,6 +232,28 @@ mod tests {
             let p = parse_str(bad);
             assert!(!p.1, "{bad}");
             assert_eq!(p.0.method, method::MINING_NOTIFY);
+        }
+    }
+
+    #[test]
+    fn coinbase_and_extranonce_must_be_whole_hex_bytes() {
+        // the coinbase verification decodes the parts one by one, the job
+        // joins them first: odd lengths shift one against the other
+        for (c1, c2) in [("0aa", "bb"), ("aa", "bbb"), ("zz", "bb"), ("aa", "b-")] {
+            let p = parse_str(&format!(
+                r#"{{"id":null,"method":"mining.notify","params":["1","00","{c1}","{c2}",[],"20000000","1703a30c","66b9a2f0",false]}}"#
+            ));
+            assert!(!p.1, "{c1} {c2}");
+        }
+        let p = parse_str(
+            r#"{"id":null,"method":"mining.notify","params":["1","00","aa","bb",[],"20000000","1703a30c","66b9a2f0",false]}"#,
+        );
+        assert!(p.1);
+        for en1 in ["0800000", "0800000z"] {
+            let p = parse_str(&format!(
+                r#"{{"id":1,"result":[[],"{en1}",4],"error":null}}"#
+            ));
+            assert!(!p.1, "extranonce1 {en1}");
         }
     }
 

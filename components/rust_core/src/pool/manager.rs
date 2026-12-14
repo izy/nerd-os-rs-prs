@@ -729,6 +729,7 @@ impl crate::pool::stratum_task::Hooks for Ctx {
         // gate new submits before tearing the transport down; the
         // transport's lock covers a submit already inside send()
         self.t.connected.store(false, Release);
+        self.m.coinbase.session_ended(self.t.pool as i32);
         // the next connection learns the pool's chain anew
         lock(&self.t.chain).reset();
         self.t.transport(&self.proto).close();
@@ -1043,23 +1044,22 @@ impl V2Hooks for V2Loop<'_> {
         // verification gets coinbase_1 = prefix + extranonce_prefix, an empty
         // extranonce1 and the full extranonce size, so that coinbase_2 (the
         // suffix) starts with the nSequence; an empty suffix has no outputs
-        // and fails the verification
-        if !job.coinbase_prefix.is_empty() {
-            let en_len = job.extranonce_prefix.len().min(32);
-            let mut c1 = crate::util::cutil::to_hex(&job.coinbase_prefix);
-            c1 += &crate::util::cutil::to_hex(&job.extranonce_prefix[..en_len]);
-            let c2 = crate::util::cutil::to_hex(&job.coinbase_suffix);
-            if let (Ok(c1), Ok(c2)) = (CString::new(c1), CString::new(c2)) {
-                c.m.process_coinbase_v2(
-                    c.t.pool,
-                    &c1,
-                    &c2,
-                    job.version,
-                    job.nbits,
-                    extranonce_size as i32,
-                );
-                c.m.note_job(c.t.pool as c_int, job.job_id.to_string().as_bytes());
-            }
+        // and an empty prefix leaves no room for the input: both fail the
+        // verification (the job is mined all the same)
+        let en_len = job.extranonce_prefix.len().min(32);
+        let mut c1 = crate::util::cutil::to_hex(&job.coinbase_prefix);
+        c1 += &crate::util::cutil::to_hex(&job.extranonce_prefix[..en_len]);
+        let c2 = crate::util::cutil::to_hex(&job.coinbase_suffix);
+        if let (Ok(c1), Ok(c2)) = (CString::new(c1), CString::new(c2)) {
+            c.m.process_coinbase_v2(
+                c.t.pool,
+                &c1,
+                &c2,
+                job.version,
+                job.nbits,
+                extranonce_size as i32,
+            );
+            c.m.note_job(c.t.pool as c_int, job.job_id.to_string().as_bytes());
         }
         crate::mining::jobs::sv2_extended(
             c.t.pool as c_int,
@@ -1370,8 +1370,7 @@ impl Manager {
     fn apply_verify_outcome(&self, cfg: &[PoolConfig; 2], pool: c_int, o: &Outcome) {
         const T: &CStr = c"stratum_manager";
         if o.parse_failed {
-            log!(Error, T, "SV2 coinbase parse failed");
-            return;
+            log!(Error, T, "Coinbase parse failed for pool {pool}");
         }
         if o.alert {
             let info = self.coinbase_info(pool);
@@ -2306,6 +2305,47 @@ mod tests {
         let info = m.coinbase_info(0);
         assert_eq!((info.check_count, info.fail_count), (1, 1));
         assert_eq!(info.result.block_height, 925_000);
+    }
+
+    #[test]
+    fn sv2_job_without_coinbase_prefix_fails_the_verification() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _j = crate::mining::jobs::test_support::fresh();
+        config::set(b"cb_verify_mode", Json::Num(Num::U(1)));
+        let m = manager(false);
+        let t = m.task(0).unwrap();
+        let ctx = Ctx {
+            m,
+            t,
+            proto: t.proto(),
+        };
+        let session = Mutex::new(V2Session::new(true));
+        // the transaction starts in the extranonce prefix (at most 32
+        // bytes): no room for the input, nothing to verify, mined all the same
+        let mut suffix = vec![0xff; 4];
+        suffix.extend([1, 0, 0xf2, 0x05, 0x2a, 1, 0, 0, 0, 1, 0x51]);
+        suffix.extend([0; 4]);
+        let job = ExtendedJob {
+            job_id: 1,
+            version: 0x2000_0000,
+            prev_hash: [0; 32],
+            ntime: 0,
+            nbits: 0x1703_4219,
+            merkle_path: Vec::new(),
+            coinbase_prefix: Vec::new(),
+            coinbase_suffix: suffix,
+            extranonce_prefix: vec![1; 32],
+        };
+        V2Loop {
+            c: &ctx,
+            session: &session,
+        }
+        .extended_job(0, job, true, 8, 1);
+        config::set(b"cb_verify_mode", Json::Null);
+        let info = m.coinbase_info(0);
+        assert_eq!((info.check_count, info.fail_count), (1, 1));
     }
 
     #[test]

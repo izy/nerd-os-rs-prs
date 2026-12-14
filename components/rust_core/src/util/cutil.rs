@@ -16,6 +16,11 @@ pub fn until_nul(s: &[u8]) -> &[u8] {
     s.iter().position(|&b| b == 0).map_or(s, |end| &s[..end])
 }
 
+/// Whether `s` is whole bytes of hex (even length, hex digits only).
+pub fn is_hex(s: &[u8]) -> bool {
+    s.len() % 2 == 0 && s.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Decodes hex like the C `hex2bin()` in mining_utils.cpp: at most `out.len()`
 /// bytes, stops at the end of `hex`, a trailing odd digit becomes the high
 /// nibble of a last byte, invalid digits decode as 0. Returns bytes written.

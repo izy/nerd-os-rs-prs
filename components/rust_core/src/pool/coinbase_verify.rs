@@ -44,6 +44,9 @@ struct Pool {
     extranonce1: Option<Vec<u8>>,
     extranonce2_len: i32,
     result: CoinbaseResult,
+    /// the last job's coinbase could not be decoded: verify() counts that
+    /// job as a failed check again (until a coinbase decodes)
+    undecodable: bool,
     ok: bool,
     checks: u32,
     fails: u32,
@@ -56,6 +59,7 @@ impl Default for Pool {
             extranonce1: None,
             extranonce2_len: 0,
             result: CoinbaseResult::zeroed(),
+            undecodable: false,
             ok: false,
             checks: 0,
             fails: 0,
@@ -125,7 +129,7 @@ impl PoolCoinbase {
         };
         let mut result = CoinbaseResult::zeroed();
         let address = user.map(user_address);
-        if coinbase::process(
+        let decoded = coinbase::process(
             coinbase_1,
             coinbase_2,
             version,
@@ -135,15 +139,42 @@ impl PoolCoinbase {
             address,
             &mut result,
         )
-        .is_err()
-        {
-            return Outcome {
-                parse_failed: true,
-                ..Default::default()
-            };
+        .is_ok();
+        // height 0 is no block's (BIP 34) and means "nothing decoded yet"
+        // to verify(), which would not count the check
+        p.undecodable = !decoded || result.block_height == 0;
+        if p.undecodable {
+            p.result = CoinbaseResult::zeroed();
+            return Self::undecodable(p, config);
         }
         p.result = result;
         self.verify(pool, config)
+    }
+
+    /// A coinbase that can't be decoded can't be verified, but the job is
+    /// still mined: with the verification on, that counts as a failed check
+    /// (the address is not found; force mode blocks the pool).
+    fn undecodable(p: &mut Pool, config: VerifyConfig) -> Outcome {
+        let mut out = Outcome {
+            parse_failed: true,
+            ..Default::default()
+        };
+        if config.mode == 0 {
+            return out;
+        }
+        out.verified = true;
+        out.alert = p.ok;
+        p.ok = false;
+        p.checks += 1;
+        p.fails += 1;
+        if config.force {
+            if p.blocked == block::NONE {
+                p.blocked = block::ADDRESS_NOT_FOUND;
+                out.reconnect = true;
+            }
+            out.check_fault = true;
+        }
+        out
     }
 
     /// Verifies the stored coinbase again (settings changed).
@@ -151,6 +182,11 @@ impl PoolCoinbase {
         let Some(p) = self.pool(pool) else {
             return Outcome::default();
         };
+        // the job still mined is the one that could not be decoded (with
+        // the verification off then, or just turned to force)
+        if p.undecodable {
+            return Self::undecodable(p, config);
+        }
         let r = pool::verify(&VerifyInput {
             mode: config.mode,
             max_fee: config.max_fee,
@@ -190,6 +226,15 @@ impl PoolCoinbase {
     pub fn clear_blocked(&mut self, pool: i32) {
         if let Some(p) = self.pool(pool) {
             p.blocked = block::NONE;
+        }
+    }
+
+    /// The pool's session ended: an undecodable job is no longer mined, so
+    /// verifying again (settings changed) does not count it, and a pool it
+    /// blocked can be unblocked and connect for new work.
+    pub fn session_ended(&mut self, pool: i32) {
+        if let Some(p) = self.pool(pool) {
+            p.undecodable = false;
         }
     }
 
@@ -274,6 +319,10 @@ impl Handle {
         self.with(|s| s.clear_blocked(pool))
     }
 
+    pub fn session_ended(&self, pool: i32) {
+        self.with(|s| s.session_ended(pool))
+    }
+
     /// The block reason (`pool::block::*`).
     pub fn blocked(&self, pool: i32) -> u8 {
         self.with(|s| s.blocked(pool))
@@ -345,6 +394,159 @@ mod tests {
         assert_eq!(s.pools[1].checks, 0);
         // a pool that does not exist
         assert_eq!(s.verify(3, cfg(1, true)), Outcome::default());
+    }
+
+    #[test]
+    fn an_undecodable_coinbase_fails_the_check() {
+        // coinbase_1 ends at the prevout: no scriptsig, nothing to verify
+        let prevout = format!("0100000001{}ffffffff", "00".repeat(32));
+        // the height pushed as 01 00: 0, which verify() would not count
+        let height_0 = format!("{prevout}0a0100");
+        for cb1 in [prevout, height_0] {
+            undecodable_coinbase(&cb1);
+        }
+    }
+
+    fn undecodable_coinbase(cb1: &str) {
+        let mut s = PoolCoinbase::default();
+        s.set_extranonce(0, Some(b"08000002"), 4);
+        let run = |s: &mut PoolCoinbase, c: VerifyConfig| {
+            s.process(
+                0,
+                cb1.as_bytes(),
+                b"00",
+                0x2000_0000,
+                0x1703_a30c,
+                None,
+                None,
+                c,
+            )
+        };
+        // off: not a check
+        let o = run(&mut s, cfg(0, true));
+        assert!(o.parse_failed && !o.verified && !o.reconnect);
+        assert_eq!((s.pools[0].checks, s.blocked(0)), (0, block::NONE));
+        // on: a failed check
+        let o = run(&mut s, cfg(1, false));
+        assert!(o.parse_failed && o.verified && !o.reconnect);
+        assert_eq!(
+            (s.pools[0].checks, s.pools[0].fails, s.blocked(0)),
+            (1, 1, block::NONE)
+        );
+        // force: the pool is blocked (and reconnected) once
+        let o = run(&mut s, cfg(2, true));
+        assert!(o.reconnect && o.check_fault);
+        assert_eq!(s.blocked(0), block::ADDRESS_NOT_FOUND);
+        assert!(!run(&mut s, cfg(2, true)).reconnect);
+    }
+
+    #[test]
+    fn an_undecodable_coinbase_fails_the_check_when_verified_again() {
+        let mut s = PoolCoinbase::default();
+        s.set_extranonce(0, Some(b"08000002"), 4);
+        let prevout = format!("0100000001{}ffffffff", "00".repeat(32));
+        let o = s.process(
+            0,
+            prevout.as_bytes(),
+            b"00",
+            0x2000_0000,
+            0x1703_a30c,
+            None,
+            None,
+            cfg(0, false),
+        );
+        assert!(o.parse_failed && !o.verified);
+        // the verification turned on (force) while that job is mined
+        let o = s.verify(0, cfg(1, true));
+        assert!(o.parse_failed && o.verified && o.reconnect && o.check_fault);
+        assert_eq!((s.pools[0].checks, s.pools[0].fails), (1, 1));
+        assert_eq!(s.blocked(0), block::ADDRESS_NOT_FOUND);
+        // a coinbase that decodes and pays the user unblocks
+        let (c1, c2, addr) = solo_coinbase(925_000);
+        let o = s.process(
+            0,
+            c1.as_bytes(),
+            c2.as_bytes(),
+            0x2000_0000,
+            0x207f_ffff,
+            Some((b"", 4)),
+            Some(addr.as_bytes()),
+            cfg(1, true),
+        );
+        assert!(!o.parse_failed && o.verified && !o.reconnect);
+        assert_eq!(s.blocked(0), block::NONE);
+        let o = s.verify(0, cfg(1, true));
+        assert!(!o.parse_failed && !o.reconnect);
+        assert_eq!((s.pools[0].checks, s.pools[0].fails), (3, 1));
+    }
+
+    #[test]
+    fn an_undecodable_job_is_not_verified_after_its_session() {
+        let mut s = PoolCoinbase::default();
+        s.set_extranonce(0, Some(b"08000002"), 4);
+        let prevout = format!("0100000001{}ffffffff", "00".repeat(32));
+        let o = s.process(
+            0,
+            prevout.as_bytes(),
+            b"00",
+            0x2000_0000,
+            0x1703_a30c,
+            None,
+            None,
+            cfg(1, true),
+        );
+        assert!(o.reconnect && s.blocked(0) == block::ADDRESS_NOT_FOUND);
+        // blocked: disconnected, the job is gone
+        s.session_ended(0);
+        // a settings change verifies again: nothing counted or blocked
+        let o = s.verify(0, cfg(1, true));
+        assert!(!o.reconnect && !o.alert && !o.check_fault);
+        assert_eq!((s.pools[0].checks, s.pools[0].fails), (1, 1));
+        s.clear_blocked(0);
+        let o = s.verify(0, cfg(1, true));
+        assert!(!o.reconnect && !o.alert);
+        assert_eq!(s.blocked(0), block::NONE);
+    }
+
+    /// A solo mining (GBT) coinbase at `height`, split as GbtLoop::job()
+    /// passes it (extranonce1 in coinbase_1, 4 bytes extranonce2), and the
+    /// address it pays.
+    fn solo_coinbase(height: u32) -> (String, String, &'static str) {
+        let addr = "bcrt1qfqpfh2ezuuv9ak5qjp6tepxavlem77xszsj5zs";
+        let spk = crate::pool::gbt::payout_script(addr).unwrap();
+        let t = crate::pool::gbt::Template {
+            height,
+            coinbase_value: 5_000_000_000,
+            ..Default::default()
+        };
+        let en1 = [0x11; 4];
+        let cb = crate::pool::gbt::Coinbase::new(&t, &spk, b"nerd", en1.len() + 4).unwrap();
+        let c1 = crate::util::cutil::to_hex(&[&cb.prefix[..], &en1].concat());
+        let c2 = crate::util::cutil::to_hex(&cb.suffix);
+        (c1, c2, addr)
+    }
+
+    #[test]
+    fn the_solo_mining_coinbase_verifies_at_any_height() {
+        // the GBT coinbase pushes heights 1 to 16 as OP_1 … OP_16 (regtest)
+        for height in [1, 16, 17, 925_000] {
+            let (c1, c2, addr) = solo_coinbase(height);
+            let mut s = PoolCoinbase::default();
+            let o = s.process(
+                0,
+                c1.as_bytes(),
+                c2.as_bytes(),
+                0x2000_0000,
+                0x207f_ffff,
+                Some((b"", 4)),
+                Some(addr.as_bytes()),
+                cfg(2, true),
+            );
+            assert!(!o.parse_failed && o.verified && !o.reconnect, "{height}");
+            let r = &s.pools[0].result;
+            assert_eq!(r.block_height, height);
+            assert_eq!(r.user_value_satoshis, 5_000_000_000, "{height}");
+        }
     }
 
     #[test]

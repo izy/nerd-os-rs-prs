@@ -327,15 +327,23 @@ pub fn process(
         return Err(Error::InvalidArg);
     }
     hex2bin(hex_from(coinbase_1, offset), &mut byte);
-    let height_len = byte[0] as usize;
     offset += 1;
 
-    if !(1..=4).contains(&height_len) || cb1_len < offset + height_len {
-        return Err(Error::InvalidArg);
-    }
-    let mut height = [0u8; 4];
-    hex2bin(hex_from(coinbase_1, offset), &mut height[..height_len]);
-    result.block_height = u32::from_le_bytes(height);
+    // heights 1 to 16 are OP_1 … OP_16 (Bitcoin Core's `CScript() << height`,
+    // the GBT coinbase, regtest), else a push of 1 to 4 bytes
+    let height_len = if (0x51..=0x60).contains(&byte[0]) {
+        result.block_height = (byte[0] - 0x50) as u32;
+        0
+    } else {
+        let height_len = byte[0] as usize;
+        if !(1..=4).contains(&height_len) || cb1_len < offset + height_len {
+            return Err(Error::InvalidArg);
+        }
+        let mut height = [0u8; 4];
+        hex2bin(hex_from(coinbase_1, offset), &mut height[..height_len]);
+        result.block_height = u32::from_le_bytes(height);
+        height_len
+    };
     offset += height_len;
 
     result.bip110_signaling = result.block_height < BIP110_SIGNAL_EXPIRY_BLOCK
