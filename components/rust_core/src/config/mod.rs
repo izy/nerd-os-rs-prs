@@ -127,7 +127,9 @@ pub fn migration_fixups(single_fan: bool, overheat_default: u16) {
             log!(Warn, TAG, "AFC deprecated, set manual 100%");
         }
         // VReg overheat temp: always off on single-fan boards (pidUseMax
-        // covers the VReg); dual-fan boards inherit the ASIC value
+        // brings the VReg into the fan's PID, and its overheat check is
+        // the board's VReg maximum, power/fan_control.rs); dual-fan boards
+        // inherit the ASIC value
         if single_fan {
             s.set(b"fan1_overheat", Json::Num(Num::U(0)));
         } else if s.get(b"fan1_overheat").is_null() {

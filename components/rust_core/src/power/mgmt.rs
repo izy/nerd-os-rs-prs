@@ -95,6 +95,9 @@ mod sys {
     pub fn bapi_num_fans() -> c_int {
         0
     }
+    pub fn bapi_vr_max_temp() -> f32 {
+        0.0
+    }
     pub fn bapi_set_fan_speed(_: c_int, _: f32) {}
     pub fn bapi_fan_rpm(_: c_int) -> u16 {
         0
@@ -372,7 +375,9 @@ pub fn run() -> ! {
     sys::bapi_set_fan_polarity(sys::bapi_invert_fan_polarity());
     let n = sys::bapi_num_fans().max(0) as usize;
     let (cfg, max) = fan_config();
-    let _ = FANS.set(FanController::new(n, POLL_MS as c_int, cfg, max));
+    let fans = FanController::new(n, POLL_MS as c_int, cfg, max);
+    fans.set_vr_max_temp(sys::bapi_vr_max_temp());
+    let _ = FANS.set(fans);
     // NQ+: the chips' internal temperature sensors are too slow for the PID,
     // the max of the board's sensors and the chips is used
     let use_max_temp = sdkconfig::BOARD == "NERDQAXEPLUS";

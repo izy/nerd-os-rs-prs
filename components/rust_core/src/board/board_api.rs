@@ -92,6 +92,9 @@ pub fn bapi_set_fan_polarity(invert: bool) {
 pub fn bapi_num_fans() -> c_int {
     info().num_fans
 }
+pub fn bapi_vr_max_temp() -> f32 {
+    info().vr_max_temp
+}
 pub fn bapi_set_fan_speed(ch: c_int, fraction: f32) {
     b::board_set_fan_speed_ch(ch, fraction)
 }

@@ -197,6 +197,9 @@ struct State {
     overheated: [bool; MAX_FANS],
     /// the ASIC chain is off (paused or shut down)
     idle: bool,
+    /// one fan: the regulator's overheat temperature (0: none), checked
+    /// as channel 1 (without a fan)
+    vr_max_temp: f32,
 }
 
 /// The PID's lowest output while mining (%).
@@ -309,6 +312,13 @@ impl FanController {
         self.with(|s| s.idle)
     }
 
+    /// One fan: the board's regulator maximum (°C, 0: none). The regulator
+    /// has no fan channel of its own; above it, it counts as channel 1
+    /// overheated all the same (the power task switches the chain off).
+    pub fn set_vr_max_temp(&self, t: f32) {
+        self.with(|s| s.vr_max_temp = t);
+    }
+
     /// One control cycle: reads the RPMs, runs the PIDs, drives the fans.
     pub fn update(&self, fans: &mut impl Fans, chip_temp_max: f32, vr_temp: f32) {
         let channels = self.channels;
@@ -351,7 +361,16 @@ impl FanController {
                 };
                 fans.set_speed(ch, s.perc[ch] as f32 / 100.0);
             }
+            if channels == 1 {
+                // false for NaN, as for a fan channel
+                s.overheated[1] = s.vr_max_temp > 0.0 && vr_temp > s.vr_max_temp;
+            }
         });
+    }
+
+    /// Channel 1 of a one-fan board: the regulator's overheat check only.
+    fn vr_only(&self, ch: c_int) -> bool {
+        self.channels == 1 && ch == 1
     }
 
     fn channel<T: Default>(&self, ch: c_int, f: impl FnOnce(&State, usize) -> T) -> T {
@@ -370,10 +389,16 @@ impl FanController {
     }
 
     pub fn overheated(&self, ch: c_int) -> bool {
+        if self.vr_only(ch) {
+            return self.with(|s| s.overheated[1]);
+        }
         self.channel(ch, |s, c| s.overheated[c])
     }
 
     pub fn overheat_temp(&self, ch: c_int) -> u16 {
+        if self.vr_only(ch) {
+            return self.with(|s| s.vr_max_temp as u16);
+        }
         self.channel(ch, |s, c| s.config[c].overheat_temp)
     }
 
@@ -430,6 +455,39 @@ mod tests {
             manual_speed: speed,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_fan_boards_check_the_regulator_too() {
+        let cfg = [manual(50), ChannelConfig::default()];
+        let fc = FanController::new(1, 2000, cfg, true);
+        let mut f = F { set: vec![] };
+        // the board has no regulator maximum: no check
+        fc.update(&mut f, 50.0, 150.0);
+        assert!(!fc.overheated(1));
+        assert_eq!(fc.overheat_temp(1), 0);
+        // 105 °C (Gamma, Gaia)
+        fc.set_vr_max_temp(105.0);
+        fc.update(&mut f, 50.0, 104.0);
+        assert!(!fc.overheated(1));
+        assert_eq!(fc.overheat_temp(1), 105);
+        fc.update(&mut f, 50.0, 106.0);
+        assert!(fc.overheated(1) && !fc.overheated(0));
+        fc.update(&mut f, 50.0, f32::NAN);
+        assert!(!fc.overheated(1));
+        // still one fan: nothing else of channel 1
+        assert!(f.set.iter().all(|&(ch, _)| ch == 0));
+        assert_eq!((fc.rpm(1), fc.speed_perc(1)), (0, 0));
+        // two fans: channel 1's own setting, not the maximum
+        let vr = ChannelConfig {
+            overheat_temp: 110,
+            ..manual(50)
+        };
+        let fc = FanController::new(2, 2000, [manual(50), vr], true);
+        fc.set_vr_max_temp(105.0);
+        fc.update(&mut f, 50.0, 106.0);
+        assert!(!fc.overheated(1));
+        assert_eq!(fc.overheat_temp(1), 110);
     }
 
     #[test]
