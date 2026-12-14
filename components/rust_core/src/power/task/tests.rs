@@ -17,6 +17,7 @@ struct Fake {
     power: [f32; 8],
     fault: (c_int, u32),
     overheated: [bool; 2],
+    fans: c_int,
     now: u64,
     request: Option<Request>,
     parked: bool,
@@ -116,6 +117,9 @@ impl Env for Fake {
             _ => 70 + ch as u16,
         }
     }
+    fn num_fans(&mut self) -> c_int {
+        self.fans
+    }
     fn influx_pwr(&mut self, v: [f32; 6]) {
         self.rec(format!("influx pwr {v:?}"));
     }
@@ -165,6 +169,7 @@ fn running() -> Fake {
         chips: vec![55.5, 57.25, 56.0, 0.0],
         sensors: vec![],
         power: [12.1, 11.5, 139.0, 120.0, 1.01, 118.8, 57.0, 52.0],
+        fans: 2,
         ..Fake::default()
     }
 }
@@ -266,6 +271,63 @@ fn temperature_selection() {
     f.sensors = vec![60.0, f32::NAN];
     t.cycle(&mut f);
     assert!(f.take().contains(&"fan 60 57".to_string()));
+}
+
+#[test]
+fn a_channel_without_a_temperature_reading_runs_its_fan_at_full_speed() {
+    let fan = |t: &PowerTask, f: &mut Fake, now_s: u64| {
+        f.now = now_s * 1_000_000;
+        t.cycle(f);
+        let l = f.take();
+        l.into_iter().find(|s| s.starts_with("fan ")).unwrap()
+    };
+    let t = PowerTask::new(false);
+    let mut f = running();
+    f.chips = vec![55.5, 0.0];
+    assert_eq!(fan(&t, &mut f, 100), "fan 55.5 57");
+    // the sensors could not be read (0): the last readings for 30 s, then
+    // NaN, the fan control's 100 %
+    f.chips = vec![0.0; 4];
+    f.power[6] = 0.0;
+    assert_eq!(fan(&t, &mut f, 102), "fan 55.5 57");
+    assert_eq!(fan(&t, &mut f, 128), "fan 55.5 57");
+    assert_eq!(fan(&t, &mut f, 130), "fan NaN NaN");
+    // what the API shows stays as read
+    assert_eq!((t.get(3), t.get(4)), (0.0, 0.0));
+    // one reading resets the wait
+    f.chips = vec![55.5, 0.0];
+    f.power[6] = 57.0;
+    assert_eq!(fan(&t, &mut f, 132), "fan 55.5 57");
+    f.chips = vec![0.0];
+    assert_eq!(fan(&t, &mut f, 134), "fan 55.5 57");
+    assert_eq!(fan(&t, &mut f, 162), "fan NaN 57");
+    // one fan: no VR channel
+    f.chips = vec![55.5, 0.0];
+    f.fans = 1;
+    f.power[6] = 0.0;
+    assert_eq!(fan(&t, &mut f, 200), "fan 55.5 0");
+    // the chain not hashing: the readings as they are, and the wait starts
+    // again when it does
+    f.chips = vec![0.0];
+    f.initialized = false;
+    assert_eq!(fan(&t, &mut f, 300), "fan 0 0");
+    f.initialized = true;
+    f.shutdown = true;
+    assert_eq!(fan(&t, &mut f, 400), "fan 0 0 idle");
+    f.shutdown = false;
+    assert_eq!(fan(&t, &mut f, 402), "fan 55.5 0");
+    assert_eq!(fan(&t, &mut f, 432), "fan NaN 0");
+
+    // a board without the VR sensor: its fan as before
+    let t = PowerTask::new(false);
+    let mut f = running();
+    f.power[6] = 0.0;
+    // no chip reading yet after the start: none to keep, as read
+    f.chips = vec![0.0];
+    assert_eq!(fan(&t, &mut f, 0), "fan 0 0");
+    f.chips = vec![55.5, 0.0];
+    assert_eq!(fan(&t, &mut f, 15), "fan 55.5 0");
+    assert_eq!(fan(&t, &mut f, 100), "fan 55.5 0");
 }
 
 #[test]

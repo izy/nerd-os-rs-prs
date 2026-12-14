@@ -66,6 +66,8 @@ pub trait Env {
     fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32, idle: bool);
     /// `what` as `fan_control_get()`: 0 RPM, 1 %, 2 overheated, 3 threshold
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16;
+    /// The fan channels: 1, or 2 (the second one for the VR).
+    fn num_fans(&mut self) -> c_int;
     fn influx_pwr(&mut self, v: [f32; 6]);
     fn influx_temperature(&mut self, chip: f32, vr: f32);
     fn influx_fan(&mut self, v: [f32; 4]);
@@ -115,6 +117,12 @@ struct Last {
     fault: c_int,
     /// a lower core voltage waits for the frequency ramp down (logged once)
     voltage_waits: bool,
+    /// the fan channel had no temperature reading while hashing (logged once)
+    no_temp: [bool; 2],
+    /// when the fan channel last had a reading, or the chain started hashing
+    temp_ok_us: [Option<u64>; 2],
+    /// the fan channel's last reading (0: none since boot)
+    temp_last: [f32; 2],
     pause: Pause,
 }
 
@@ -155,6 +163,57 @@ fn cmax(a: f32, b: f32) -> f32 {
 
 fn truthy(x: f32) -> bool {
     x != 0.0
+}
+
+/// A fan channel counts as without a reading after this long with none while
+/// the chain hashes: the NQ+ chips report every 15 s, the first time 15 s
+/// after the start (`ASIC_TEMP_PERIOD_US`).
+const NO_TEMP_US: u64 = 30_000_000;
+
+/// The fan control's inputs, chip and VR. A sensor that can't be read gives
+/// 0, as if it read 0 °C: the PID would slow the fan to its minimum and the
+/// overheat check would never trip. While the chain hashes, a channel
+/// without a reading keeps its last one for [`NO_TEMP_US`], then gets NaN,
+/// which runs its fan at 100 % (and leaves the PID as it was until the
+/// readings come back). A VR sensor that never gave a reading is taken as
+/// not fitted.
+fn fan_inputs(env: &mut impl Env, last: &mut Last, temps: [f32; 2], hashing: bool) -> [f32; 2] {
+    let now = env.now_us();
+    let channels = env.num_fans().clamp(1, 2) as usize;
+    let mut out = temps;
+    for ch in 0..channels {
+        let t = temps[ch];
+        let read = !t.is_nan() && t > 0.0;
+        if read {
+            last.temp_last[ch] = t;
+        }
+        let seen = last.temp_last[ch] > 0.0;
+        // the last reading, or the start of hashing if later
+        let since = last.temp_ok_us[ch].get_or_insert(now);
+        if read || !hashing {
+            *since = now;
+        }
+        let missing = hashing && (ch == 0 || seen) && now.saturating_sub(*since) >= NO_TEMP_US;
+        let what = ["chip", "VR"][ch];
+        if missing && !last.no_temp[ch] {
+            log!(
+                Error,
+                TAG,
+                "no {what} temperature reading - fan {ch} at 100%"
+            );
+        } else if !missing && last.no_temp[ch] && hashing {
+            log!(Warn, TAG, "{what} temperature reading back");
+        }
+        last.no_temp[ch] = missing;
+        if missing {
+            out[ch] = f32::NAN;
+        } else if hashing && !read && seen {
+            // the PID is not to take a 0 °C (it would slow the fan to its
+            // minimum and wind its state down) for a gap in the readings
+            out[ch] = last.temp_last[ch];
+        }
+    }
+    out
 }
 
 impl PowerTask {
@@ -361,7 +420,8 @@ impl PowerTask {
 
         let powered = self.pause_step(env, &mut last);
         self.apply_asic_settings(env, &mut last);
-        if env.is_initialized() {
+        let initialized = env.is_initialized();
+        if initialized {
             env.request_chip_temps();
         }
         self.log_chip_temps(env);
@@ -392,7 +452,13 @@ impl PowerTask {
 
         // the chain is off while paused or shut down: let the fans idle
         let idle = !powered || env.is_shutdown();
-        env.fan_update(chip_temp_max, vr_temp, idle);
+        let [chip, vr] = fan_inputs(
+            env,
+            &mut last,
+            [chip_temp_max, vr_temp],
+            !idle && initialized,
+        );
+        env.fan_update(chip, vr, idle);
 
         let over = [env.fan_get(0, 2) != 0, env.fan_get(1, 2) != 0];
         if over[0] || over[1] {

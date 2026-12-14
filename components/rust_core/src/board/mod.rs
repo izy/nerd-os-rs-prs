@@ -1143,15 +1143,12 @@ impl Board {
                 if index > 0 {
                     0.0
                 } else {
-                    crate::drivers::emc2101::internal_temp(&mut crate::drivers::i2c::Master) as f32
-                        + 5.0
+                    axe_internal_temp()
                 }
             }
             NerdAxeGamma | NerdAxeGaia => {
                 if !initialized {
-                    return crate::drivers::emc2101::internal_temp(&mut crate::drivers::i2c::Master)
-                        as f32
-                        + 5.0;
+                    return axe_internal_temp();
                 }
                 if index > 0 {
                     return 0.0;
@@ -1208,8 +1205,9 @@ impl Board {
                     Buck::Rev7(d) => d.temperature(&mut SmBus),
                     _ => crate::drivers::tmp1075::read_temperature(VR_TMP1075),
                 };
-                // the TPS53667 reads 8 °C low on the NerdOCTAXE-γ
-                if id == NerdOctaxeGamma && hw.tps53667 {
+                // the TPS53667 reads 8 °C low on the NerdOCTAXE-γ (0: no
+                // reading)
+                if id == NerdOctaxeGamma && hw.tps53667 && t != 0.0 {
                     t + 8.0
                 } else {
                     t
@@ -1549,6 +1547,15 @@ fn q1373_detect(io: &Fxl6408) -> (bool, bool, bool) {
         if eth { "populated" } else { "not populated" }
     );
     (six, eth, tps53667)
+}
+
+/// The EMC2101's internal temperature + 5 °C; 0 if it can't be read (not
+/// 5 °C: the power task takes 0 as no reading).
+fn axe_internal_temp() -> f32 {
+    match crate::drivers::emc2101::internal_temp(&mut crate::drivers::i2c::Master) {
+        0 => 0.0,
+        t => t as f32 + 5.0,
+    }
 }
 
 /// The number of chip temperature sensors (TMP1075 0, 2, 3; 1 is the VR's).

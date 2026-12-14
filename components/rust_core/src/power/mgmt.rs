@@ -304,6 +304,9 @@ impl Env for Board {
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16 {
         fan_get(ch, what)
     }
+    fn num_fans(&mut self) -> c_int {
+        sys::bapi_num_fans()
+    }
     fn influx_pwr(&mut self, v: [f32; 6]) {
         crate::services::influx::api::influx_task_set_pwr(v[0], v[1], v[2], v[3], v[4], v[5]);
     }
