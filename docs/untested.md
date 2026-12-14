@@ -167,6 +167,27 @@ And on the NerdAxe Gamma (BM1370, 2026-12-01): two pause/resume cycles, 1150 mV 
 
 Still to test: a CAN slave (its frequency comes from the master).
 
+## A refused ASIC frequency keeps the old one
+
+A frequency the power task cannot set (no PLL settings, as below about
+41 MHz, or over the board's maximum) leaves the chips at their
+frequency: the log says "pll setting not found for … MHz, staying at …
+MHz" once. A lower core voltage written with a refused lower frequency
+waits until a frequency that can be set has come down; with a refused
+higher one it is set at once, as before. After a mining resume the chain
+ramps only to a frequency set after the resume (a refused one leaves it
+at its reset frequency, about 56 MHz), and the refused frequency is
+tried and logged once again. The ramp's first step from a frequency off
+the 6.25 MHz grid no longer goes past the target (43 to 41 MHz sent 37.5
+MHz and stopped). Host tests only; needs, on a running device: a PATCH
+of the settings with frequency 20 and a lower voltage (the chips keep
+their frequency and voltage, one log line), then a valid lower frequency
+(the ramp, then the voltage); a frequency over the board's maximum (the
+chips keep their frequency; the board's validation error and one log
+line); a pause and resume through the API while frequency 20 is set (the
+chain stays at its reset frequency, one log line); and a ramp from 43 to
+41 MHz (41 MHz reached).
+
 ## CAN with a short extranonce2 (PR #115)
 
 With a Stratum V1 pool that gives a 2 or 3 byte extranonce2 (e.g. NiceHash), the slave ID now sits in the top 7 bits of that width, and the master uses ID 0 while slaves are active (`slave_extranonce2()` in `mining/tasks.rs`). For 4 bytes or more the layout is unchanged. Covered by host tests only; needs a CAN master with slaves on such a pool, checking that the slaves' shares are accepted (no duplicates).
