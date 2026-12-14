@@ -20,6 +20,7 @@ const TAG: &CStr = c"w5500";
 idf_const!(ETHERNET_EVENT_CONNECTED: i32 = eth_event_t_ETHERNET_EVENT_CONNECTED, 2);
 idf_const!(ETHERNET_EVENT_DISCONNECTED: i32 = eth_event_t_ETHERNET_EVENT_DISCONNECTED, 3);
 idf_const!(IP_EVENT_ETH_GOT_IP: i32 = ip_event_t_IP_EVENT_ETH_GOT_IP, 4);
+idf_const!(IP_EVENT_ETH_LOST_IP: i32 = ip_event_t_IP_EVENT_ETH_LOST_IP, 5);
 idf_const!(ESP_EVENT_ANY_ID: i32 = ESP_EVENT_ANY_ID, -1);
 idf_const!(pub GPIO_NC: c_int = gpio_num_t_GPIO_NUM_NC, -1);
 idf_const!(ESP_ERR_INVALID_STATE: EspErr = ESP_ERR_INVALID_STATE, 0x103);
@@ -476,7 +477,7 @@ static LINK_UP: AtomicBool = AtomicBool::new(false);
 static HAS_IP: AtomicBool = AtomicBool::new(false);
 static IP: Mutex<String> = Mutex::new(String::new());
 
-/// The network manager's hooks: a new IP, a lost link.
+/// The network manager's hooks: a new IP, a lost link or address.
 type Hook = fn();
 static HOOKS: Mutex<(Option<Hook>, Option<Hook>)> = Mutex::new((None, None));
 
@@ -675,16 +676,22 @@ unsafe extern "C" fn eth_event(_: *mut c_void, _: *const c_char, id: i32, _: *mu
         }
         ETHERNET_EVENT_DISCONNECTED => {
             LINK_UP.store(false, Ordering::Release);
-            HAS_IP.store(false, Ordering::Release);
-            *IP.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
             log!(Warn, TAG, "ETH link DOWN");
-            // not under the lock: the manager may set the hooks
-            let hook = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).1;
-            if let Some(h) = hook {
-                h();
-            }
+            ip_gone();
         }
         _ => {}
+    }
+}
+
+/// No address any more (the link down, or the lease lost): the network
+/// manager falls back to WiFi.
+fn ip_gone() {
+    HAS_IP.store(false, Ordering::Release);
+    *IP.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    // not under the lock: the manager may set the hooks
+    let hook = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).1;
+    if let Some(h) = hook {
+        h();
     }
 }
 
@@ -693,6 +700,15 @@ fn ip_str(a: &[u8; 4]) -> String {
 }
 
 unsafe extern "C" fn ip_event(_: *mut c_void, _: *const c_char, id: i32, data: *mut c_void) {
+    if id == IP_EVENT_ETH_LOST_IP {
+        // no address for CONFIG_ESP_NETIF_IP_LOST_TIMER_INTERVAL (120 s):
+        // the lease ran out with the link up (also raised that long after a
+        // link down, handled already); DHCP goes on, a new lease is a new
+        // IP_EVENT_ETH_GOT_IP
+        log!(Warn, TAG, "ETH LOST IP");
+        ip_gone();
+        return;
+    }
     if id != IP_EVENT_ETH_GOT_IP || data.is_null() {
         return;
     }
@@ -717,6 +733,13 @@ unsafe extern "C" fn ip_event(_: *mut c_void, _: *const c_char, id: i32, data: *
     }
 }
 
+/// The event handlers: (an ETH event, else IP), the event, the handler.
+const HANDLERS: [(bool, i32, EventHandler); 3] = [
+    (true, ESP_EVENT_ANY_ID, eth_event),
+    (false, IP_EVENT_ETH_GOT_IP, ip_event),
+    (false, IP_EVENT_ETH_LOST_IP, ip_event),
+];
+
 /// Registers the event handlers and starts the driver (once).
 pub fn start() -> EspErr {
     if STARTED.load(Ordering::Acquire) {
@@ -727,10 +750,10 @@ pub fn start() -> EspErr {
         return ESP_ERR_INVALID_STATE;
     }
     // without the driver lock (the handlers' registration)
-    let e = sys::register_handler(true, ESP_EVENT_ANY_ID, eth_event);
-    assert_eq!(e, ESP_OK, "esp_event_handler_register(ETH_EVENT)");
-    let e = sys::register_handler(false, IP_EVENT_ETH_GOT_IP, ip_event);
-    assert_eq!(e, ESP_OK, "esp_event_handler_register(IP_EVENT)");
+    for (eth, id, handler) in HANDLERS {
+        let e = sys::register_handler(eth, id, handler);
+        assert_eq!(e, ESP_OK, "esp_event_handler_register({eth}, {id})");
+    }
     let e = match driver().eth.as_ref() {
         Some(eth) => sys::eth_start(eth),
         None => ESP_ERR_INVALID_STATE,
@@ -772,8 +795,61 @@ pub fn ip() -> String {
 pub(crate) mod api {
     use super::*;
 
-    /// The network manager's hooks: a new IP, a lost link.
+    /// The network manager's hooks: a new IP, a lost link or address.
     pub fn w5500_set_hooks(got_ip: Option<Hook>, link_down: Option<Hook>) {
         *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = (got_ip, link_down);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn fallback() {
+        FALLBACKS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn a_lost_lease_falls_back_like_a_lost_link() {
+        // the event is handled at all
+        assert!(HANDLERS
+            .iter()
+            .any(|&(eth, id, _)| !eth && id == IP_EVENT_ETH_LOST_IP));
+
+        api::w5500_set_hooks(None, Some(fallback));
+        LINK_UP.store(true, Ordering::Release);
+        HAS_IP.store(true, Ordering::Release);
+        *IP.lock().unwrap() = "192.168.1.20".into();
+        // SAFETY: the event carries no data that is read
+        unsafe {
+            ip_event(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                IP_EVENT_ETH_LOST_IP,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!has_ip());
+        assert_eq!(ip(), "0.0.0.0");
+        assert_eq!(FALLBACKS.load(Ordering::Acquire), 1);
+        // the cable is still in: DHCP goes on
+        assert!(link_up());
+
+        // the link down too
+        // SAFETY: as above
+        unsafe {
+            eth_event(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                ETHERNET_EVENT_DISCONNECTED,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!link_up());
+        assert_eq!(FALLBACKS.load(Ordering::Acquire), 2);
+        api::w5500_set_hooks(None, None);
     }
 }

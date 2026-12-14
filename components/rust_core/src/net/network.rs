@@ -826,6 +826,7 @@ fn eth_got_ip() {
     on_event(Event::EthGotIp);
 }
 
+/// The Ethernet link down, or its address lost.
 fn eth_link_down() {
     on_event(Event::EthLinkDown);
 }

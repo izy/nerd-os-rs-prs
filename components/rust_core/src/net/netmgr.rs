@@ -1,11 +1,12 @@
 //! The network manager's decisions (port of `main/network/network_manager.cpp`):
 //! which interface is preferred (Ethernet over WiFi), the access point
 //! switched off for good with the first IP, WiFi stopped while Ethernet has
-//! an IP and restarted when its link goes down, and the hooks on the first
-//! IP and on a change of the preferred interface. The events come from the
-//! WiFi/Ethernet drivers; the C++ side carries out the returned actions
-//! (`esp_wifi_*`, `esp_netif_set_default_netif()`, event bits, hooks) in
-//! their bit order, the order of the former code.
+//! an IP and restarted when it loses it (its link down, or the lease lost
+//! with the link up), and the hooks on the first IP and on a change of the
+//! preferred interface. The events come from the WiFi/Ethernet drivers; the
+//! C++ side carries out the returned actions (`esp_wifi_*`,
+//! `esp_netif_set_default_netif()`, event bits, hooks) in their bit order,
+//! the order of the former code.
 //!
 //! The state is behind a lock: it is written by the event loop and read by
 //! the HTTP and display tasks.
@@ -18,6 +19,8 @@ pub enum Event {
     WifiGotIp,
     WifiDisconnected,
     EthGotIp,
+    /// the Ethernet link went down, or its address was lost
+    /// (`IP_EVENT_ETH_LOST_IP`, the link still up)
     EthLinkDown,
 }
 
@@ -160,8 +163,9 @@ pub(crate) mod api {
     use super::*;
 
     /// `ev`: 0 WiFi got an IP, 1 WiFi disconnected, 2 Ethernet got an IP,
-    /// 3 Ethernet link down. The `NETMGR_ACT_*` bits to carry out, in bit
-    /// order; the preferred interface (`NETMGR_*`) in `*preferred`.
+    /// 3 Ethernet link down or address lost. The `NETMGR_ACT_*` bits to
+    /// carry out, in bit order; the preferred interface (`NETMGR_*`) in
+    /// `*preferred`.
     ///
     pub fn netmgr_event(ev: c_int, eth_netif: bool, wifi_netif: bool) -> (u32, c_int) {
         let ev = match ev {
