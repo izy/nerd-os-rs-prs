@@ -44,6 +44,9 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 #CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
 CONFIG_MBEDTLS_SSL_PROTO_TLS1_2=y
+# no TLS 1.2 renegotiation: no client here needs it, and a server could
+# start one inside a stratum read
+# CONFIG_MBEDTLS_SSL_RENEGOTIATION is not set
 
 # TLS buffers (avoid handshake failures on large records)
 CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384

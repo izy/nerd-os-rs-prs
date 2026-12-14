@@ -9,10 +9,12 @@
 //! socket down without the lock, so a writer blocked in
 //! `esp_transport_write()` fails out and releases it; the Noise keys are
 //! published only after the handshake. The reads (`recv()`, the Noise
-//! handshake and frames) run without that lock but hold the shared `io`
-//! lock, which `close()`/`connect()` take exclusively before they free the
-//! handle. The Noise sending half lives under the state lock, the receiving
-//! half under its own, so a share submit never waits for a frame.
+//! handshake and frames) wait for data without that lock but hold the
+//! shared `io` lock, which `close()`/`connect()` take exclusively before
+//! they free the handle. A TLS read then takes the state lock for the read
+//! itself: mbedTLS must not run a read and a write on one connection at the
+//! same time. The Noise sending half lives under the state lock, the
+//! receiving half under its own, so a share submit never waits for a frame.
 
 use crate::idf::idf_const;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -105,8 +107,19 @@ mod sys {
     pub unsafe fn esp_transport_connect(_: Handle, _: *const c_char, _: c_int, _: c_int) -> c_int {
         -1
     }
-    pub unsafe fn esp_transport_read(_: Handle, _: *mut c_char, _: c_int, _: c_int) -> c_int {
-        -1
+    use std::cell::{Cell, RefCell};
+    /// For the tests: a read gets its timeout.
+    type ReadHook = Box<dyn FnMut(c_int) -> c_int>;
+    thread_local! {
+        /// for the tests: what `esp_transport_poll_read()` returns
+        pub static POLL_READ: Cell<c_int> = const { Cell::new(-1) };
+        /// for the tests: what `esp_transport_get_errno()` returns
+        pub static ERRNO: Cell<c_int> = const { Cell::new(0) };
+        /// for the tests: `esp_transport_read()`
+        pub static ON_READ: RefCell<Option<ReadHook>> = const { RefCell::new(None) };
+    }
+    pub unsafe fn esp_transport_read(_: Handle, _: *mut c_char, _: c_int, timeout: c_int) -> c_int {
+        ON_READ.with(|f| f.borrow_mut().as_mut().map_or(-1, |f| f(timeout)))
     }
     pub unsafe fn esp_transport_write(_: Handle, _: *const c_char, _: c_int, _: c_int) -> c_int {
         -1
@@ -115,10 +128,10 @@ mod sys {
         -1
     }
     pub unsafe fn esp_transport_poll_read(_: Handle, _: c_int) -> c_int {
-        -1
+        POLL_READ.with(Cell::get)
     }
     pub unsafe fn esp_transport_get_errno(_: Handle) -> c_int {
-        0
+        ERRNO.with(Cell::get)
     }
     pub unsafe fn esp_transport_get_socket(_: Handle) -> c_int {
         -1
@@ -171,9 +184,10 @@ pub struct Transport {
     require_auth: AtomicBool,
 }
 
-// SAFETY: the raw handle is used under the state lock, or (the blocking
-// reads) under the shared `io` lock, which close/connect take exclusively
-// before they free it; the keep-alive pointer stays inside the locked state
+// SAFETY: the raw handle is used under the state lock, or (the waits for
+// data, the TCP and Noise reads) under the shared `io` lock, which
+// close/connect take exclusively before they free it; the keep-alive
+// pointer stays inside the locked state
 unsafe impl Send for Transport {}
 // SAFETY: see Send
 unsafe impl Sync for Transport {}
@@ -479,6 +493,26 @@ impl Transport {
         if t.is_null() {
             return -ENOTCONN;
         }
+        // TLS: mbedTLS must not read and write one connection at the same
+        // time (a read sends alerts, and with renegotiation runs a handshake
+        // that a share write would then run too): the wait for data runs
+        // without the state lock, the read itself under it, as send() does.
+        // The read does not wait for data again, only for the rest of a
+        // record (at most the socket's receive timeout, 5 s).
+        let locked = if self.kind == Kind::Tls {
+            // SAFETY: a connected handle that close/connect free only after
+            // the read guard is gone
+            match unsafe { sys::esp_transport_poll_read(t, IO_TIMEOUT_MS) } {
+                0 => return -EAGAIN,
+                // a socket error: the read would fail with it, not wait
+                r if r < 0 => return read_failed(t, r),
+                _ => {}
+            }
+            Some(self.lock())
+        } else {
+            None
+        };
+        let timeout = if locked.is_some() { 0 } else { IO_TIMEOUT_MS };
         // SAFETY: a connected handle that close/connect free only after the
         // read guard is gone; pointer and length come from the same slice
         let r = unsafe {
@@ -486,7 +520,7 @@ impl Transport {
                 t,
                 buf.as_mut_ptr() as *mut c_char,
                 buf.len() as c_int,
-                IO_TIMEOUT_MS,
+                timeout,
             )
         };
         if r > 0 {
@@ -498,11 +532,7 @@ impl Transport {
         if r == TRANSPORT_CLOSED_BY_FIN {
             return 0;
         }
-        // SAFETY: as above, the handle is still open
-        let e = unsafe { sys::esp_transport_get_errno(t) };
-        let e = if e > 0 { e } else { ECONNRESET };
-        log!(Warn, TAG, "read failed ret={r} errno={e} ({})", err_text(e));
-        -e
+        read_failed(t, r)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -558,5 +588,65 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// A failed read of `t` (`r`): the socket's errno, negated (ECONNRESET if
+/// none).
+fn read_failed(t: Handle, r: c_int) -> c_int {
+    // SAFETY: an open handle (the caller holds the read guard)
+    let e = unsafe { sys::esp_transport_get_errno(t) };
+    let e = if e > 0 { e } else { ECONNRESET };
+    log!(Warn, TAG, "read failed ret={r} errno={e} ({})", err_text(e));
+    -e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_tls_read_runs_under_the_state_lock() {
+        for kind in [Kind::Tls, Kind::Tcp] {
+            let t = Arc::new(Transport::new(kind));
+            // a fake handle: the host stubs never use it
+            t.lock().t = 1 as Handle;
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let (t2, reads2) = (t.clone(), reads.clone());
+            sys::ON_READ.with(|f| {
+                *f.borrow_mut() = Some(Box::new(move |timeout| {
+                    // a share write (send()) would wait for the state lock
+                    let locked = t2.state.try_lock().is_err();
+                    reads2.lock().unwrap().push((locked, timeout));
+                    5
+                }))
+            });
+            sys::POLL_READ.with(|p| p.set(1));
+            assert_eq!(t.recv(&mut [0; 8]), 5);
+            // TLS: nothing arrived, no read at all
+            sys::POLL_READ.with(|p| p.set(0));
+            let r = t.recv(&mut [0; 8]);
+            // TLS: a socket error, no read either; its errno, or
+            // ECONNRESET without one
+            sys::POLL_READ.with(|p| p.set(-1));
+            sys::ERRNO.with(|e| e.set(113));
+            let e = t.recv(&mut [0; 8]);
+            sys::ERRNO.with(|e| e.set(0));
+            let reset = t.recv(&mut [0; 8]);
+            sys::ON_READ.with(|f| *f.borrow_mut() = None);
+            t.lock().t = core::ptr::null_mut();
+            let reads = reads.lock().unwrap().clone();
+            if kind == Kind::Tls {
+                // waited without the lock, read under it without waiting again
+                assert_eq!(
+                    (reads, r, e, reset),
+                    (vec![(true, 0)], -EAGAIN, -113, -ECONNRESET)
+                );
+            } else {
+                // TCP reads and writes don't share state: no lock
+                assert_eq!(reads, [(false, IO_TIMEOUT_MS); 4]);
+            }
+        }
     }
 }
