@@ -155,6 +155,19 @@ mining again. Not tested: the 12 V actually pulled after the shutdown
 (the case behind it, seen on a Q1373 with an older firmware); covered by a
 unit test only. Needs someone at the miner.
 
+## One-fan boards: the regulator overheat check
+
+On one-fan boards with a regulator maximum in their profile (Gamma and
+Gaia: 105 °C), a regulator temperature above it now switches the chain
+off as on two-fan boards ("System overheated (… vr=…°C/thresh=105°C)",
+VREG temperature fault). Host tests only, and only built for the
+NERDQAXEPLUS2; needs a Gamma or Gaia build: hours of normal mining with
+no such shutdown (the regulator temperature well below 105 °C), and, if
+it can be done safely (or with the maximum lowered in a test build), the
+regulator heated above the maximum: the chain switches off with the VREG
+fault. The NerdAxe (no maximum) and the two-fan boards should behave as
+before.
+
 ## Frequency ramp in its own task
 
 The ASIC frequency ramp (`mining/asic/ramp.rs`) runs in its own task with only the UART; the chain's init no longer ramps, and the power task only sets the target, so the fan control and the overheat check keep running during a ramp. A lower core voltage waits until the frequency has come down. Tested by Claude on the Q1373 (2026-11-28): boot and two pause/resume cycles (the init holds the locks ~1–3 s instead of ~8–13 s, the fans followed the rising load during the ramp, the slowest API answer during a resume was 3.1 s), lowering 1010 mV / 425 MHz to 1000 mV / 400 MHz (the voltage after the ramp down) and back (the voltage before the ramp up).
