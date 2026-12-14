@@ -145,6 +145,37 @@ pub fn migration_fixups(single_fan: bool, overheat_default: u16) {
     });
 }
 
+/// Every boot: an overheat temperature out of range (0 switched the cutoff
+/// off; stored before the limits were checked) becomes `overheat_default`,
+/// for the channels the board has: single-fan boards keep `fan1_overheat`
+/// 0 (no VR channel). False if nothing changed.
+pub fn overheat_fixups(single_fan: bool, overheat_default: u16) -> bool {
+    let keys: &[&[u8]] = if single_fan {
+        &[b"overheat_temp"]
+    } else {
+        &[b"overheat_temp", b"fan1_overheat"]
+    };
+    with(|s| {
+        let mut changed = false;
+        for &key in keys {
+            let v = match s.get(key) {
+                Json::Null => continue,
+                v => v.to_u16(),
+            };
+            if !cfg::overheat_temp_valid(v as u32) {
+                log!(
+                    Warn,
+                    TAG,
+                    "Overheat temp {v} not allowed, set to {overheat_default}"
+                );
+                s.set(key, Json::Num(Num::U(overheat_default as u64)));
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
 /// If the document changed since the last write: serializes it and passes
 /// it to `write` (with the document locked, so no change is lost); a
 /// successful write clears the changed flag. False if a write failed.
@@ -253,5 +284,24 @@ pub(crate) mod tests {
         assert_eq!(get_u16(b"fan1_overheat", 0), 75);
         migration_fixups(true, 75);
         assert_eq!(get_u16(b"fan1_overheat", 9), 0);
+    }
+
+    #[test]
+    fn overheat_temps_out_of_range_get_the_default_at_boot() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0 switched the cutoff off; a value above 100 °C does not protect
+        assert!(load(b"{\"overheat_temp\":0,\"fan1_overheat\":300}"));
+        assert!(overheat_fixups(false, 70));
+        assert_eq!(get_u16(b"overheat_temp", 0), 70);
+        assert_eq!(get_u16(b"fan1_overheat", 0), 70);
+        assert!(!overheat_fixups(false, 70));
+        // single-fan boards keep fan1_overheat 0 (no VR channel)
+        assert!(load(b"{\"overheat_temp\":85,\"fan1_overheat\":0}"));
+        assert!(!overheat_fixups(true, 70));
+        assert_eq!(get_u16(b"overheat_temp", 0), 85);
+        assert_eq!(get_u16(b"fan1_overheat", 9), 0);
+        // not stored: the default applies anyway
+        assert!(load(b"{}"));
+        assert!(!overheat_fixups(false, 70) && !has(b"overheat_temp"));
     }
 }

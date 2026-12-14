@@ -574,16 +574,28 @@ fn handle_settings_cmd(p: &[u8]) {
             set_u16(k(b"autofanspeed", b"fan1mode"), mode as u16);
             set_u16(k(b"fanspeed", b"fan1speed"), speed as u16);
             set_u16(k(b"pid_temp", b"fan1_pid_temp"), target as u16);
-            set_u16(k(b"overheat_temp", b"fan1_overheat"), overheat as u16);
+            // 0 would switch the cutoff off: a limit out of range is ignored
+            let overheat_ok = crate::config::cfg::overheat_temp_valid(overheat as u32);
+            if overheat_ok {
+                set_u16(k(b"overheat_temp", b"fan1_overheat"), overheat as u16);
+            }
             // the board holds the mode and the PID target, the fan control
             // the rest (as the settings handlers reload both)
             crate::board::api::board_load_settings();
             crate::power::mgmt::fan_load_settings();
-            log!(
-                Info,
-                TAG_SLAVE,
-                "CMD SET_FAN ch{ch} mode={mode} overheat={overheat} → applied"
-            );
+            if overheat_ok {
+                log!(
+                    Info,
+                    TAG_SLAVE,
+                    "CMD SET_FAN ch{ch} mode={mode} overheat={overheat} → applied"
+                );
+            } else {
+                log!(
+                    Warn,
+                    TAG_SLAVE,
+                    "CMD SET_FAN ch{ch} mode={mode} → applied, overheat {overheat}°C ignored"
+                );
+            }
             send_config = true;
         }
         CMD_SET_DISPLAY if p.len() >= 3 => {

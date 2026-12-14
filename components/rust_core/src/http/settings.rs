@@ -120,6 +120,12 @@ pub(crate) fn screen_off_secs(v: &Json) -> Option<u32> {
     })
 }
 
+/// An overheat temperature: 1 to 100 °C, else ignored (0 would switch the
+/// cutoff off).
+pub(crate) fn overheat_temp(v: &Json) -> Option<u32> {
+    uint(v, 0xffff).filter(|&t| crate::config::cfg::overheat_temp_valid(t))
+}
+
 pub(crate) fn boolean(v: &Json) -> Option<bool> {
     v.as_bool()
 }
@@ -197,7 +203,7 @@ pub(crate) fn fans(doc: &Json, out: &mut Out) {
         out.num(
             S::FanOverheatTemp,
             ch,
-            uint(field(fan, "overheatTemp"), 0xffff),
+            overheat_temp(field(fan, "overheatTemp")),
         );
         let pid = field(fan, "pid");
         if pid.is_object() {
@@ -229,6 +235,30 @@ mod tests {
         assert_eq!(hundredths(1e9), 65535);
         assert_eq!(hundredths(f32::NAN), 0);
         assert_eq!(tenths(2.25), 23);
+    }
+
+    #[test]
+    fn an_overheat_temp_out_of_range_is_ignored() {
+        use crate::util::ajson::{deserialize, Num};
+        // 0 switched the cutoff off, a limit above 100 °C doesn't protect
+        for (t, ok) in [(0, false), (1, true), (70, true), (100, true), (101, false)] {
+            assert_eq!(overheat_temp(&Json::Num(Num::U(t))).is_some(), ok, "{t}");
+        }
+        let overheat = |w: Vec<Write>| -> Vec<(Setting, i32, u32)> {
+            w.into_iter()
+                .filter(|w| matches!(w.setting, S::OverheatTemp | S::FanOverheatTemp))
+                .map(|w| (w.setting, w.index, w.num))
+                .collect()
+        };
+        let doc = deserialize(
+            br#"{"overheat_temp":0,"fans":[{"overheatTemp":65535},{"overheatTemp":75}]}"#,
+        )
+        .unwrap();
+        let v1 = crate::http::v1::settings::settings_v1(&doc, false);
+        assert_eq!(overheat(v1), [(S::FanOverheatTemp, 1, 75)]);
+        let doc = deserialize(br#"{"fans":[{"overheatTemp":85},{"overheatTemp":0}]}"#).unwrap();
+        let v2 = crate::http::v2::settings::settings_v2(&doc);
+        assert_eq!(overheat(v2), [(S::FanOverheatTemp, 0, 85)]);
     }
 
     #[test]

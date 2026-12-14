@@ -100,6 +100,12 @@ fn fan(v: &Json) -> Option<Json> {
         return None;
     }
     let mut out = pick(v, &FAN_KEYS);
+    // an overheat temperature above 100 °C is not applied (as by the
+    // settings API): left out, so the profile shows what it applies
+    out.retain(|(k, v)| {
+        k != b"overheatTemp"
+            || !is_uint(v, crate::config::cfg::OVERHEAT_TEMP_MAX as u64 + 1, 0xffff)
+    });
     let ok = out.iter().all(|(k, v)| match k.as_slice() {
         // 0 manual, 1 automatic, 2 PID, 3 (second fan) as the first fan
         b"mode" => is_uint(v, 0, 3),
@@ -595,6 +601,26 @@ mod tests {
             );
         }
         assert_eq!(p(r#"{"profiles":[]}"#), Ok(vec![]));
+    }
+
+    #[test]
+    fn an_overheat_temp_above_100_is_left_out() {
+        // not applied (as by the settings API): the profile doesn't show it
+        let fans = |f: &str| {
+            let body = format!(r#"{{"profiles":[{{"name":"a","settings":{{"fans":{f}}}}}]}}"#);
+            parse_patch(body.as_bytes()).map(|l| l[0].settings.get("fans").serialize())
+        };
+        let fans = |f: &str| fans(f).map(|s| String::from_utf8(s).unwrap());
+        assert_eq!(
+            fans(r#"[{"mode":0,"overheatTemp":150},{"overheatTemp":100}]"#).as_deref(),
+            Ok(r#"[{"mode":0},{"overheatTemp":100}]"#)
+        );
+        // 0 is still refused
+        assert_eq!(fans(r#"[{"overheatTemp":0}]"#), Err(Error::BadSettings));
+        // a profile stored before is kept, without it
+        let stored = parse_stored(br#"[{"name":"a","settings":{"fans":[{"overheatTemp":300}]}}]"#);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].settings.get("fans").serialize(), b"[{}]");
     }
 
     #[test]

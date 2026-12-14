@@ -1,8 +1,8 @@
 //! The body of `PATCH /api/system` (v1, with `StratumManager::saveSettings()`).
 
 use crate::http::settings::{
-    boolean, fans, field, flag, hundredths, nonzero, num_f32, screen_off_secs, string, uint, Out,
-    Setting as S, Write,
+    boolean, fans, field, flag, hundredths, nonzero, num_f32, overheat_temp, screen_off_secs,
+    string, uint, Out, Setting as S, Write,
 };
 use crate::util::ajson::Json;
 
@@ -24,7 +24,7 @@ pub fn settings_v1(doc: &Json, dual_pool: bool) -> Vec<Write> {
         uint(f("stratumDifficulty"), 0xffff_ffff),
     );
     out.bool(S::FlipScreen, 0, boolean(f("flipscreen")));
-    out.num(S::OverheatTemp, 0, uint(f("overheat_temp"), 0xffff));
+    out.num(S::OverheatTemp, 0, overheat_temp(f("overheat_temp")));
     out.bool(S::InvertScreen, 0, boolean(f("invertscreen")));
     out.bool(S::FanPolarity, 0, boolean(f("invertfanpolarity")));
     out.num(S::TempControlMode, 0, uint(f("autofanspeed"), 0xffff));

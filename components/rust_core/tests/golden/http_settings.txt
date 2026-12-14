@@ -67,7 +67,7 @@ sha256 50feff80be8d55662b4420d08ffe55d8939537642c439bfed1fa4f64a273a229
 | 
 === v1_bodies_match_reference
 count 30000
-sha256 77c9b1226315739f3ee4b3a34c8c1e094e1657d1a8f95d6890115719887db5d8
+sha256 15ab7913f838cee6baaf863e6a2484438c3281ffa6b45c9cab06f65356158e71
 --- sample 0
 | "{\"p" dual false -> false
 | 
@@ -97,7 +97,7 @@ sha256 77c9b1226315739f3ee4b3a34c8c1e094e1657d1a8f95d6890115719887db5d8
 | 
 === v2_bodies_match_reference
 count 30000
-sha256 e4797cc06dcef7223e9544134ab32f1adc49478347416d428a45ce14b8595839
+sha256 11b66509ffe9408f39ad862222d4bab2c6fc9a8525ad74e59d44e29f8164aa7f
 --- sample 0
 | "{\"autoScreenOff\":18446744073709551616,\"hostname\":false}" -> (true, [false, false])
 | 

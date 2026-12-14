@@ -226,6 +226,10 @@ pub fn init(single_fan: bool, overheat_default: u16) {
         migrate_from_legacy(&nvs, single_fan, overheat_default);
         config::mark_dirty();
     }
+    // the overheat limits as the settings take them now (written below)
+    if config::overheat_fixups(single_fan, overheat_default) {
+        config::mark_dirty();
+    }
     drop(nvs);
     // during boot, before the flush task runs
     flush_sync();

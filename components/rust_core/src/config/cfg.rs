@@ -130,6 +130,23 @@ pub fn fan_overheat_temp(ch: usize) -> u16 {
         u16v(b"fan1_overheat", k::OVERHEAT_TEMP)
     }
 }
+/// The highest overheat (shutdown) temperature taken, in °C. The web UI
+/// offers 40 to 90 °C (the CAN swarm page up to 100 °C); a limit above that
+/// no longer protects the board, and 0 would switch the cutoff off.
+pub const OVERHEAT_TEMP_MAX: u16 = 100;
+/// Whether `t` can be an overheat temperature: 1 to [`OVERHEAT_TEMP_MAX`] °C.
+pub fn overheat_temp_valid(t: u32) -> bool {
+    (1..=OVERHEAT_TEMP_MAX as u32).contains(&t)
+}
+/// A stored overheat temperature, or the board's default if it is not one
+/// (stored before the limits were checked).
+pub fn overheat_temp_or_default(t: u16) -> u16 {
+    if overheat_temp_valid(t as u32) {
+        t
+    } else {
+        k::OVERHEAT_TEMP as u16
+    }
+}
 pub fn fan_pid_use_max() -> bool {
     flag(b"fan_pid_max", 1)
 }
@@ -195,4 +212,24 @@ pub fn influx_org() -> CString {
 }
 pub fn influx_prefix() -> CString {
     s(b"influx_prefix", k::INFLUX_PREFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_overheat_temp_out_of_range_is_the_default() {
+        // 0 switched the cutoff off: the board's default (70 °C) instead
+        for (t, want) in [
+            (0, 70),
+            (1, 1),
+            (85, 85),
+            (100, 100),
+            (101, 70),
+            (65535, 70),
+        ] {
+            assert_eq!(overheat_temp_or_default(t), want, "{t}");
+        }
+    }
 }

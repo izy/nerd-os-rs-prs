@@ -194,10 +194,20 @@ fn fan_config() -> ([ChannelConfig; MAX_FANS], bool) {
         } else {
             config::get_u16(b"fan1speed", 100)
         };
-        c.overheat_temp = config::get_u16(
+        let overheat = config::get_u16(
             key(b"overheat_temp", b"fan1_overheat"),
             sdkconfig::OVERHEAT_TEMP as u16,
         );
+        // 0 would switch the cutoff off (a value stored before the limits)
+        c.overheat_temp = config::cfg::overheat_temp_or_default(overheat);
+        if c.overheat_temp != overheat {
+            log!(
+                Warn,
+                TAG,
+                "ch{ch}: overheat temp {overheat}°C not allowed, using {}°C",
+                c.overheat_temp
+            );
+        }
         c.target_temp = config::get_u16(key(b"pid_temp", b"fan1_pid_temp"), pid[0]);
         c.p = config::get_u16(key(b"pid_p", b"fan1_pid_p"), pid[1]);
         c.i = config::get_u16(key(b"pid_i", b"fan1_pid_i"), pid[2]);
