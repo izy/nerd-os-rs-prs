@@ -8,6 +8,10 @@
 //! coinbasevalue, default_witness_commitment}`,
 //! `result.transactions[].{txid, data}`, and `error.message`. Everything
 //! else is skipped, at any depth.
+//!
+//! The answer comes from the node, over plain HTTP: what it can make the
+//! reader keep is bounded (the nesting, and the transactions to what a block
+//! can hold), and memory it cannot have fails the answer, not the firmware.
 
 use super::gbt::{Template, Tx};
 
@@ -125,6 +129,8 @@ pub struct Parser {
     tx_wtxid: [u8; 32],
     /// 1-based indexes of the transactions it depends on
     tx_depends: Vec<u32>,
+    /// the bytes of transaction data decoded, kept or not
+    tx_data: usize,
 }
 
 const HAVE_VERSION: u8 = 1;
@@ -136,6 +142,33 @@ const HAVE_VALUE: u8 = 32;
 const HAVE_ALL: u8 = 63;
 /// a short string or number longer than this is not one we keep
 const MAX_SHORT: usize = 256;
+/// Containers nested deeper than this make no template (it nests 5 deep: the
+/// answer, `result`, `transactions`, a transaction, its `depends`).
+const MAX_DEPTH: usize = 32;
+/// The transactions' data in all, at most: a block's largest serialized size
+/// (`MAX_BLOCK_SERIALIZED_SIZE`), which header and coinbase share.
+const MAX_TX_DATA: usize = 4_000_000;
+/// Transactions at most: as many as fit in a block at 60 bytes, the smallest
+/// a transaction can be (also the most a transaction can depend on).
+const MAX_TXS: usize = MAX_TX_DATA / 60;
+
+const TOO_LARGE: Error = Error::Syntax("template too large");
+const NO_MEMORY: Error = Error::Syntax("out of memory");
+
+/// `v.push(x)` for a list that grows with the template: at most `MAX_TXS`
+/// long, doubled but not past that, and memory that is not there fails the
+/// answer.
+fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), Error> {
+    if v.len() == MAX_TXS {
+        return Err(TOO_LARGE);
+    }
+    if v.len() == v.capacity() {
+        let more = v.len().max(16).min(MAX_TXS - v.len());
+        v.try_reserve_exact(more).map_err(|_| NO_MEMORY)?;
+    }
+    v.push(x);
+    Ok(())
+}
 
 fn hex_digit(c: u8) -> Option<u8> {
     match c {
@@ -191,6 +224,7 @@ impl Parser {
             tx_fee: 0,
             tx_wtxid: [0; 32],
             tx_depends: Vec::new(),
+            tx_data: 0,
         }
     }
 
@@ -204,6 +238,15 @@ impl Parser {
             limit: Some(max_bytes),
             ..Self::new()
         }
+    }
+
+    /// Room for `n` more bytes of the transaction's data.
+    fn data_room(&mut self, n: usize) -> Result<(), Error> {
+        if self.tx_data + n > MAX_TX_DATA {
+            return Err(TOO_LARGE);
+        }
+        self.tx_data += n;
+        self.tx.data.try_reserve(n).map_err(|_| NO_MEMORY)
     }
 
     fn place(&self) -> Place {
@@ -253,6 +296,9 @@ impl Parser {
             }
             Place::Root
         } else {
+            if self.stack.len() >= MAX_DEPTH {
+                return Err(Error::Syntax("nested too deep"));
+            }
             self.container(self.field, object)
         };
         if place == Place::ErrorObj {
@@ -304,7 +350,7 @@ impl Parser {
             }
             // the hex was decoded into a growing buffer: give back the rest
             self.tx.data.shrink_to_fit();
-            self.tpl.transactions.push(core::mem::take(&mut self.tx));
+            push(&mut self.tpl.transactions, core::mem::take(&mut self.tx))?;
             return Ok(());
         };
         // (BIP 22: a fee may be missing or negative if unknown; then the
@@ -328,14 +374,14 @@ impl Parser {
                 .tx_depends
                 .iter()
                 .all(|&d| d >= 1 && self.kept.get(d as usize - 1) == Some(&true));
-        self.kept.push(fits);
+        push(&mut self.kept, fits)?;
         if fits {
             self.kept_bytes += tx.data.len();
             self.kept_fees += self.tx_fee;
-            self.wtxids.push(self.tx_wtxid);
+            push(&mut self.wtxids, self.tx_wtxid)?;
             let mut tx = tx;
             tx.data.shrink_to_fit();
-            self.tpl.transactions.push(tx);
+            push(&mut self.tpl.transactions, tx)?;
         }
         Ok(())
     }
@@ -424,7 +470,7 @@ impl Parser {
             },
             Field::Depend => {
                 let d = n().and_then(|d| u32::try_from(d).ok());
-                self.tx_depends.push(d.ok_or(Error::Field("depends"))?);
+                push(&mut self.tx_depends, d.ok_or(Error::Field("depends"))?)?;
             }
             // `error` as a literal: only `null` is no error
             Field::ErrorSlot if s != b"null" => self.error = true,
@@ -463,13 +509,13 @@ impl Parser {
         match self.field {
             Field::Data => {
                 let bad = Error::Field("data");
+                self.data_room((run.len() + self.nibble.is_some() as usize) / 2)?;
                 if let Some(hi) = self.nibble.take() {
                     self.tx
                         .data
                         .push(hi << 4 | hex_digit(run[0]).ok_or(bad.clone())?);
                     run = &run[1..];
                 }
-                self.tx.data.reserve(run.len() / 2);
                 let mut pairs = run.chunks_exact(2);
                 for p in &mut pairs {
                     match (hex_digit(p[0]), hex_digit(p[1])) {
@@ -586,7 +632,10 @@ impl Parser {
         if self.field == Field::Data {
             let d = hex_digit(c).ok_or(Error::Field("data"))?;
             match self.nibble.take() {
-                Some(hi) => self.tx.data.push(hi << 4 | d),
+                Some(hi) => {
+                    self.data_room(1)?;
+                    self.tx.data.push(hi << 4 | d)
+                }
                 None => self.nibble = Some(d),
             }
             return Ok(());
@@ -807,5 +856,93 @@ mod tests {
         let no_hash = answer.replacen(r#""hash""#, r#""hush""#, 1);
         let mut p = Parser::with_limit(100);
         assert_eq!(p.feed(no_hash.as_bytes()), Err(Error::Field("transaction")));
+    }
+
+    /// The answer with `txs` in place of its transactions.
+    fn with_txs(txs: &str) -> String {
+        let (head, rest) = ANSWER.split_once(r#""transactions":["#).unwrap();
+        let (_, tail) = rest.split_once(r#"}],"coinbaseaux""#).unwrap();
+        format!(r#"{head}"transactions":[{txs}],"coinbaseaux"{tail}"#)
+    }
+
+    fn tx(data_hex: &str, depends: &str) -> String {
+        format!(
+            r#"{{"data":"{data_hex}","txid":"{}","hash":"{}","depends":[{depends}],"fee":0}}"#,
+            "11".repeat(32),
+            "22".repeat(32)
+        )
+    }
+
+    fn parse_limited(text: &[u8], limit: usize, chunk: usize) -> Result<Template, Error> {
+        let mut p = Parser::with_limit(limit);
+        for c in text.chunks(chunk) {
+            p.feed(c)?;
+        }
+        p.finish()
+    }
+
+    #[test]
+    fn what_the_node_can_make_it_keep_is_bounded() {
+        // nesting, in a member that is skipped
+        let deep = |n| {
+            ANSWER.replace(
+                r#""vbavailable":{}"#,
+                &format!(r#""vbavailable":{}{}"#, "[".repeat(n), "]".repeat(n)),
+            )
+        };
+        assert!(parse_in(deep(MAX_DEPTH - 2).as_bytes(), 1000).is_ok());
+        assert_eq!(
+            parse_in(deep(MAX_DEPTH - 1).as_bytes(), 1000),
+            Err(Error::Syntax("nested too deep"))
+        );
+        assert_eq!(
+            parse_in(deep(100_000).as_bytes(), 1000),
+            Err(Error::Syntax("nested too deep"))
+        );
+
+        // the data of a full block, in two transactions, in odd chunks (a
+        // byte split across them)
+        let half = "ab".repeat(MAX_TX_DATA / 2);
+        let full = with_txs(&format!("{},{}", tx(&half, ""), tx(&half, "")));
+        let t = parse_in(full.as_bytes(), 4097).unwrap();
+        let kept: usize = t.transactions.iter().map(|t| t.data.len()).sum();
+        assert_eq!(kept, MAX_TX_DATA);
+        // with a limit nothing of it is kept, but it is still read
+        let t = parse_limited(full.as_bytes(), 1000, 4097).unwrap();
+        assert!(t.transactions.is_empty());
+        // a byte more
+        let more = format!("{},{},{}", tx(&half, ""), tx(&half, ""), tx("00", ""));
+        let more = with_txs(&more);
+        assert_eq!(parse_in(more.as_bytes(), 4097), Err(TOO_LARGE));
+        assert_eq!(parse_in(more.as_bytes(), 1), Err(TOO_LARGE));
+        assert_eq!(parse_limited(more.as_bytes(), 1000, 4097), Err(TOO_LARGE));
+        // one transaction larger than a block, read before the limit drops it
+        let huge = with_txs(&tx(&"ab".repeat(MAX_TX_DATA + 1), ""));
+        assert_eq!(parse_limited(huge.as_bytes(), 1000, 4097), Err(TOO_LARGE));
+
+        // a flood of tiny transactions
+        let one = tx("00", "");
+        let txs = |n| vec![one.as_str(); n].join(",");
+        let t = parse_in(with_txs(&txs(MAX_TXS)).as_bytes(), 65536).unwrap();
+        assert_eq!(t.transactions.len(), MAX_TXS);
+        assert!(t.transactions.capacity() <= MAX_TXS);
+        let flood = with_txs(&txs(MAX_TXS + 1));
+        assert_eq!(parse_in(flood.as_bytes(), 65536), Err(TOO_LARGE));
+        // with a limit the first 1000 (a byte each) are kept, but every
+        // one counts
+        let t = parse_limited(with_txs(&txs(MAX_TXS)).as_bytes(), 1000, 65536).unwrap();
+        assert_eq!(t.transactions.len(), 1000);
+        assert_eq!(parse_limited(flood.as_bytes(), 1000, 65536), Err(TOO_LARGE));
+
+        // a transaction that depends on more than a block can hold
+        let ones = |n| vec!["1"; n].join(",");
+        let first = tx("00", "");
+        let depends = |n| with_txs(&format!("{first},{}", tx("00", &ones(n))));
+        let t = parse_limited(depends(MAX_TXS).as_bytes(), 1000, 4096).unwrap();
+        assert_eq!(t.transactions.len(), 2);
+        assert_eq!(
+            parse_limited(depends(MAX_TXS + 1).as_bytes(), 1000, 4096),
+            Err(TOO_LARGE)
+        );
     }
 }
