@@ -86,6 +86,15 @@ Still to test:
   freeing them when the driver refuses to uninstall. Needs a W5500 that fails
   after the driver install, for example a missing interrupt line.
 
+## Pool ping: no new session while the last one runs
+
+A ping round is skipped (logged, the statistics unchanged) while the
+pool's last ping session still runs, which other ICMP traffic can make
+it do; each such session held a task and a raw socket. Host tests only;
+needs a miner pinged by another host at ≥1 packet/s for an hour with the
+pool ping on: the free heap and the task list stay flat, and rounds are
+skipped only while the traffic lasts.
+
 ## Display screens in Rust
 
 The screens of the display (formerly `main/displays/ui.cpp`) are built in Rust (`src/display/ui.rs` on the LVGL layer `src/display/lvgl.rs`); the C++ driver keeps the panel, the LVGL task, the buttons and the screen state machine.
