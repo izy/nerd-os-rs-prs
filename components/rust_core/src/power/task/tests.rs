@@ -23,6 +23,8 @@ struct Fake {
     resume_ok: bool,
     mining_state: Option<MiningState>,
     ramping: bool,
+    /// set_asic_frequency() fails below this (no PLL settings)
+    no_pll_below: f32,
 }
 
 impl Fake {
@@ -61,7 +63,7 @@ impl Env for Fake {
     }
     fn set_asic_frequency(&mut self, mhz: f32) -> bool {
         self.rec(format!("frequency {mhz}"));
-        true
+        mhz >= self.no_pll_below
     }
     fn frequency_ramping(&mut self) -> bool {
         self.ramping
@@ -464,6 +466,74 @@ fn a_lower_voltage_waits_for_the_frequency_ramp() {
     let v = l.iter().position(|s| s == "voltage 1.1").unwrap();
     let fr = l.iter().position(|s| s == "frequency 650").unwrap();
     assert!(v < fr);
+}
+
+#[test]
+fn a_refused_frequency_keeps_the_voltage() {
+    let t = PowerTask::new(false);
+    let mut f = running();
+    f.no_pll_below = 40.0;
+    t.cycle(&mut f);
+    f.take();
+    // 20 MHz has no PLL settings: the chips stay at 600 MHz, and the lower
+    // voltage waits for a frequency that comes down
+    f.mhz = 20;
+    f.mv = 950;
+    t.cycle(&mut f);
+    let l = f.take();
+    assert!(l.contains(&"frequency 20".to_string()));
+    assert!(!l.iter().any(|s| s.starts_with("voltage")));
+    // not tried again
+    for _ in 0..3 {
+        t.cycle(&mut f);
+        let l = f.take();
+        assert!(!l
+            .iter()
+            .any(|s| s.starts_with("voltage") || s.starts_with("frequency")));
+    }
+    // one that works: the frequency, then the voltage once it is down
+    f.mhz = 500;
+    t.cycle(&mut f);
+    let l = f.take();
+    assert!(l.contains(&"frequency 500".to_string()));
+    assert!(!l.iter().any(|s| s.starts_with("voltage")));
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"voltage 0.95".to_string()));
+
+    // refused, then back to the frequency running: nothing to set, and the
+    // refused one is tried again when it comes again
+    f.mhz = 20;
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"frequency 20".to_string()));
+    f.mhz = 500;
+    t.cycle(&mut f);
+    assert!(!f.take().iter().any(|s| s.starts_with("frequency")));
+    f.mhz = 20;
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"frequency 20".to_string()));
+}
+
+#[test]
+fn a_refused_frequency_is_tried_again_after_a_resume() {
+    let t = PowerTask::new(false);
+    let mut f = running();
+    f.no_pll_below = 40.0;
+    f.parked = true;
+    f.resume_ok = true;
+    t.cycle(&mut f);
+    f.mhz = 20;
+    t.cycle(&mut f);
+    f.request = Some(Request::Pause);
+    cycles(&t, &mut f, 2, 2_000_000);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    f.take();
+    // a new chain: the frequency is sent again, the refused one too
+    f.request = Some(Request::Resume);
+    let l = cycles(&t, &mut f, 6, 2_000_000);
+    assert!(l.contains(&"board resume".to_string()));
+    let tried = |l: &[String]| l.iter().filter(|s| *s == "frequency 20").count();
+    assert_eq!(tried(&l), 1);
+    assert_eq!(f.mining_state, Some(MiningState::Running));
 }
 
 #[test]

@@ -1065,6 +1065,9 @@ impl Board {
             axe_tps().clear_faults(&mut SmBus);
         }
         self.with_asic((), |a| a.driver().reset());
+        // the ramp starts from the reset frequency again, to the frequency
+        // the power task sets after the resume (not the one before it)
+        crate::mining::asic::ramp::forget();
         crate::drivers::serial::set_baud(crate::drivers::serial::BOOT_BAUD);
         crate::drivers::serial::clear();
         self.init_asics()

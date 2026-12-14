@@ -55,6 +55,16 @@ pub fn request(mhz: f32) {
     WAKE.notify_all();
 }
 
+/// A new chain (mining resumed): no target until one is requested. The
+/// chain starts at its reset frequency; without this the ramp went back to
+/// the frequency requested before the pause, even if the power task had
+/// refused the one set since (the voltage set with it is applied at the
+/// resume).
+pub fn forget() {
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = (None, false);
+    RAMPING.store(false, Ordering::Release);
+}
+
 /// The chain is not at the requested frequency yet.
 pub fn ramping() -> bool {
     RAMPING.load(Ordering::Acquire)
@@ -293,6 +303,19 @@ mod tests {
         drive(&mut f, &mut active);
         let again: Vec<f32> = frequency_ramp(56.25, 75.0).collect();
         assert_eq!(f.sent[1..], again[..]);
+    }
+
+    #[test]
+    fn a_resume_forgets_the_target() {
+        // (the only test of the static target)
+        request(600.0);
+        assert!(ramping());
+        forget();
+        assert!(!ramping());
+        assert_eq!(wait_target(0), (None, false));
+        request(500.0);
+        assert_eq!(wait_target(0), (Some(500.0), true));
+        assert_eq!(wait_target(0), (Some(500.0), false));
     }
 
     #[test]

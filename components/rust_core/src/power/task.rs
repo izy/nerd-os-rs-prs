@@ -115,6 +115,9 @@ struct Last {
     fault: c_int,
     /// a lower core voltage waits for the frequency ramp down (logged once)
     voltage_waits: bool,
+    /// the frequency last refused (no PLL settings, over the board's
+    /// maximum): not tried again until another one is set (0: none)
+    refused_frequency: u16,
     pause: Pause,
 }
 
@@ -204,12 +207,29 @@ impl PowerTask {
                 last.voltage_waits = false;
             }
         }
-        if mhz != last.asic_frequency {
+        if mhz == last.asic_frequency {
+            last.refused_frequency = 0;
+        } else if mhz != last.refused_frequency {
             log!(Info, TAG, "setting new asic frequency to {mhz}MHz");
-            if !env.set_asic_frequency(mhz as f32) {
-                log!(Error, TAG, "pll setting not found for {mhz}MHz");
+            if env.set_asic_frequency(mhz as f32) {
+                last.asic_frequency = mhz;
+                last.refused_frequency = 0;
+            } else {
+                // the chips stay at the old frequency, and a lower voltage
+                // waits for one that came down (none set since the boot or
+                // resume: the chain's reset frequency)
+                if last.asic_frequency == 0 {
+                    log!(Error, TAG, "pll setting not found for {mhz}MHz");
+                } else {
+                    log!(
+                        Error,
+                        TAG,
+                        "pll setting not found for {mhz}MHz, staying at {}MHz",
+                        last.asic_frequency
+                    );
+                }
+                last.refused_frequency = mhz;
             }
-            last.asic_frequency = mhz;
         }
         let hz = env.vr_frequency();
         if hz != last.vr_frequency {
@@ -337,6 +357,7 @@ impl PowerTask {
                     last.vr_frequency = 0;
                     last.fault = ERROR_NONE;
                     last.voltage_waits = false;
+                    last.refused_frequency = 0;
                     env.clear_hardware_errors();
                     env.close_mining_gate(false);
                     last.pause.state = MiningState::Running;

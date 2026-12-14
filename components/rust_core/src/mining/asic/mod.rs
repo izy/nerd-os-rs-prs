@@ -256,7 +256,9 @@ pub fn pll_settings(target: f32) -> Option<Pll> {
 }
 
 /// The frequencies to set on the way from `current` to `target` (MHz): first
-/// onto the 6.25 MHz grid in the direction of the target (if not on it), then
+/// onto the 6.25 MHz grid in the direction of the target (if not on it; not
+/// past the target, which can be off the grid and have no grid point with
+/// PLL settings beyond it: 43 to 41 MHz gave 37.5 MHz and stopped), then
 /// in 6.25 MHz steps up to the target, then the target once more. The chip
 /// gets 100 ms after every step except the last. Lazy: an absurd target
 /// fails at the first frequency without PLL settings, as before.
@@ -273,9 +275,9 @@ pub fn frequency_ramp(current: f32, target: f32) -> impl Iterator<Item = f32> {
         if align {
             align = false;
             current = if direction > 0.0 {
-                (current / STEP).ceil() * STEP
+                ((current / STEP).ceil() * STEP).min(target)
             } else {
-                (current / STEP).floor() * STEP
+                ((current / STEP).floor() * STEP).max(target)
             };
             return Some(current);
         }
@@ -338,6 +340,15 @@ mod tests {
         let down: Vec<f32> = frequency_ramp(503.0, 490.0).collect();
         assert_eq!(down, [500.0, 493.75, 490.0, 490.0]);
         assert_eq!(frequency_ramp(500.0, 500.0).collect::<Vec<_>>(), [500.0]);
+        // the alignment does not pass the target: below 43.75 MHz the grid
+        // has no PLL settings
+        let low: Vec<f32> = frequency_ramp(43.0, 41.0).collect();
+        assert_eq!(low, [41.0, 41.0]);
+        assert!(low.iter().all(|&f| pll_settings(f).is_some()));
+        assert_eq!(
+            frequency_ramp(490.0, 492.0).collect::<Vec<_>>(),
+            [492.0, 492.0]
+        );
     }
 
     #[test]
