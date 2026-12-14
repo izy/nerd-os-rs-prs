@@ -322,7 +322,11 @@ pub fn is_private_addr(ip: IpAddr) -> bool {
 /// The host of an `Origin` header `http://host[:port][/...]`; `None` for any
 /// other scheme (the device serves http only).
 pub fn origin_host(origin: &[u8]) -> Option<&[u8]> {
-    let rest = origin.strip_prefix(b"http://")?;
+    authority_host(origin.strip_prefix(b"http://")?)
+}
+
+/// The host of `host[:port][/...]`, an IPv6 literal with its brackets.
+fn authority_host(rest: &[u8]) -> Option<&[u8]> {
     if rest.starts_with(b"[") {
         // an IPv6 literal, with its brackets
         let end = rest.iter().position(|&c| c == b']')?;
@@ -335,9 +339,9 @@ pub fn origin_host(origin: &[u8]) -> Option<&[u8]> {
     Some(&rest[..end])
 }
 
-/// The `Origin` to check: `value` as read, `len` the header's length (0 if
-/// missing); a header that is there but could not be read counts as a
-/// foreign origin, not as none.
+/// The `Origin` (or `Host`) to check: `value` as read, `len` the header's
+/// length (0 if missing); a header that is there but could not be read
+/// counts as a foreign one, not as none.
 pub fn origin_header(len: usize, value: Option<&[u8]>) -> Option<&[u8]> {
     value.or((len > 0).then_some(b""))
 }
@@ -345,7 +349,8 @@ pub fn origin_header(len: usize, value: Option<&[u8]>) -> Option<&[u8]> {
 /// Whether a request may use the API: in AP mode always; otherwise the
 /// requester must have a private address (also when the `Origin` names the
 /// device, `localhost` or `*.local`), and an `Origin`, if sent, must name
-/// the device, `localhost`, a `.local` host or a private IPv4 or IPv6 address.
+/// the device, `localhost`, a `.local` host or a private or loopback IPv4 or
+/// IPv6 address.
 pub fn network_allowed(
     ap_mode: bool,
     request_ip: IpAddr,
@@ -361,18 +366,50 @@ pub fn network_allowed(
     let Some(origin) = origin else {
         return true; // direct access, not from a browser page
     };
-    let Some(host) = origin_host(origin) else {
+    origin_host(origin).is_some_and(|host| lan_host(host, hostname))
+}
+
+/// Whether a request may use the API by the name it was sent to (its `Host`
+/// header): in AP mode always; otherwise, if sent, it must name the device,
+/// `localhost`, a `.local` host or a private or loopback IPv4 or IPv6
+/// address. A page whose own name was rebound to the device's address sends
+/// its name, and no `Origin` with a GET.
+pub fn host_allowed(ap_mode: bool, host: Option<&[u8]>, hostname: &[u8]) -> bool {
+    ap_mode
+        || host.map_or(true, |h| {
+            authority_host(h).is_some_and(|h| lan_host(h, hostname))
+        })
+}
+
+/// Whether `host` (no port) is a LAN name of the device: its hostname,
+/// `localhost` or a `.local` host, in any case and maybe with a final dot,
+/// or a private or loopback IPv4 or IPv6 address (an IPv6 one maybe with a
+/// zone, an IPv4-mapped one judged as IPv4). An empty one is not (the
+/// hostname is empty until it is set). None of these can be a name an
+/// attacker rebinds: a numeric host is never looked up.
+fn lan_host(host: &[u8], hostname: &[u8]) -> bool {
+    fn no_dot(h: &[u8]) -> &[u8] {
+        h.strip_suffix(b".").unwrap_or(h)
+    }
+    let host = no_dot(host);
+    if host.is_empty() {
         return false;
-    };
-    host == hostname
-        || host == b"localhost"
-        || host.ends_with(b".local")
-        || parse_ipv4(host).is_some_and(|ip| ip != u32::MAX && is_private(ip))
+    }
+    let lan_ipv4 = |ip: u32| ip != u32::MAX && (is_private(ip) || ip >> 24 == 127);
+    host.eq_ignore_ascii_case(no_dot(hostname))
+        || host.eq_ignore_ascii_case(b"localhost")
+        || host.len() >= 6 && host[host.len() - 6..].eq_ignore_ascii_case(b".local")
+        || parse_ipv4(host).is_some_and(lan_ipv4)
         || host
             .strip_prefix(b"[")
             .and_then(|h| h.strip_suffix(b"]"))
+            // a zone (`%eth0`, `%25eth0` URL-encoded) is not part of it
+            .and_then(|h| h.split(|&c| c == b'%').next())
             .and_then(|h| core::str::from_utf8(h).ok()?.parse::<Ipv6Addr>().ok())
-            .is_some_and(|ip| is_private_v6(&ip))
+            .is_some_and(|ip| match ip.to_ipv4_mapped() {
+                Some(v4) => lan_ipv4(v4.into()),
+                None => ip.is_loopback() || is_private_v6(&ip),
+            })
 }
 
 pub(crate) mod api {
@@ -561,5 +598,57 @@ mod tests {
         assert!(check(0, None));
         assert!(check(14, Some(b"http://x.local")));
         assert!(!check(0, Some(b"")));
+    }
+
+    #[test]
+    fn a_name_rebound_to_the_device_cannot_use_the_api() {
+        let allowed = |host: &[u8]| host_allowed(false, Some(host), b"nerdqaxe");
+        // a page of attacker.example, its name now resolving to the device
+        assert!(!allowed(b"attacker.example"));
+        assert!(!allowed(b"attacker.example:80"));
+        assert!(!allowed(b"nerdqaxe.attacker.example"));
+        assert!(!allowed(b"local.attacker.example"));
+        assert!(!allowed(b"8.8.8.8"));
+        assert!(!allowed(b"[2001:db8::1]"));
+        assert!(!allowed(b"[fd00::1"));
+        assert!(!allowed(b"attacker.example."));
+        assert!(!allowed(b"[::ffff:8.8.8.8]"));
+        assert!(!allowed(b"[2001:db8::1%eth0]"));
+        assert!(!allowed(b"[::ffff:255.255.255.255]"));
+        // a hostname set with a final dot, asked for with or without it
+        assert!(host_allowed(false, Some(b"miner."), b"miner."));
+        assert!(host_allowed(false, Some(b"Miner"), b"miner."));
+        assert!(!allowed(b"."));
+        // the device's own names and private addresses, with a port
+        for host in [
+            &b"nerdqaxe"[..],
+            b"NerdQAxe:80",
+            b"localhost",
+            b"miner.local",
+            b"Miner.Local:8080",
+            b"192.168.1.5",
+            b"10.0.0.7:80",
+            b"[fd00::1]",
+            b"[fe80::1]:80",
+            // an SSH tunnel to the device
+            b"127.0.0.1:8080",
+            b"[::1]:8080",
+            // a zone, an IPv4-mapped address, a final dot
+            b"[fe80::1%eth0]",
+            b"[fe80::1%25eth0]:80",
+            b"[::ffff:192.168.1.5]",
+            b"[::ffff:127.0.0.1]:8080",
+            b"nerdqaxe.local.",
+            b"192.168.1.5.:80",
+        ] {
+            assert!(allowed(host), "{}", String::from_utf8_lossy(host));
+        }
+        // no Host header (HTTP/1.0), AP mode, and one too long to read
+        assert!(host_allowed(false, None, b"x"));
+        assert!(host_allowed(true, Some(b"attacker.example"), b"x"));
+        assert!(!host_allowed(false, origin_header(300, None), b"x"));
+        assert!(!host_allowed(false, origin_header(300, None), b""));
+        let lan = IpAddr::V4(0xc0a8_0105.into());
+        assert!(!network_allowed(false, lan, Some(b"http://"), b""));
     }
 }

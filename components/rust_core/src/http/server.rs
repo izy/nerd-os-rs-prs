@@ -101,17 +101,25 @@ fn network_allowed(req: &mut Request) -> bool {
     // an Origin header that does not fit counts as a foreign one
     let origin = req.header(c"Origin", 128);
     let origin_len = req.header_len(c"Origin");
+    // the name the request was sent to (see `host_allowed()`)
+    let host = req.header(c"Host", 256);
+    let host_len = req.header_len(c"Host");
     let hostname = crate::system::hostname();
     if crate::http::auth::network_allowed(
         ap_mode,
         ip,
         crate::http::auth::origin_header(origin_len, origin.as_deref().map(CStr::to_bytes)),
         hostname.to_bytes(),
+    ) && crate::http::auth::host_allowed(
+        ap_mode,
+        crate::http::auth::origin_header(host_len, host.as_deref().map(CStr::to_bytes)),
+        hostname.to_bytes(),
     ) {
         return true;
     }
     let origin = origin.as_deref().map_or("-".into(), CStr::to_string_lossy);
-    log!(Error, T, "denied: {ip} (origin {origin})");
+    let host = host.as_deref().map_or("-".into(), CStr::to_string_lossy);
+    log!(Error, T, "denied: {ip} (origin {origin}, host {host})");
     false
 }
 
