@@ -100,10 +100,8 @@ impl Otp {
         config::set(KEY_SESSION_KEY, Json::Str(key.into_bytes()));
         config::set(KEY_SECRET, Json::Str(self.secret.clone().into_bytes()));
         config::set(KEY_ENABLED, Json::Num(Num::U(self.enabled as u64)));
-        set_replay_state(ReplayState {
-            base_step: 0,
-            mask: 0,
-        });
+        // the used codes stay used: PATCH /api/v2/otp saves right after its
+        // code was checked (a new secret clears them in start_enrollment())
         flush();
     }
 
@@ -394,12 +392,8 @@ mod tests {
         assert!(otpauth_uri("h", "A", "m", "S").contains(":h-A?"));
     }
 
-    #[test]
-    fn enrollment_validate_and_sessions() {
-        let _g = crate::config::tests::LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::config::load(b"{}");
+    /// Starts an enrollment (OTP off, none active); the new secret.
+    fn enroll() -> String {
         with(|o| {
             o.enabled = false;
             o.enrollment = false;
@@ -407,25 +401,60 @@ mod tests {
         let Enrollment::Started(uri) = start_enrollment("h", "AA:BB:CC", "m") else {
             panic!("not started");
         };
+        let secret = uri.split("secret=").nth(1).unwrap().split('&').next();
+        secret.unwrap().to_string()
+    }
+
+    /// The TOTP code of `secret` at `now`.
+    fn code(secret: &str, now: i64) -> String {
+        let mut key = [0u8; 32];
+        let n = base32_decode(secret.as_bytes(), &mut key);
+        format!("{:06}", hotp(&key[..n], (now / 30) as u64))
+    }
+
+    #[test]
+    fn a_used_code_stays_used_when_otp_is_saved() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::config::load(b"{}");
+        let now = 1_794_900_000i64;
+        let secret = enroll();
+        let c = code(&secret, now);
+        // PATCH /api/v2/otp: the code checked, then the flag saved
+        assert!(validate(c.as_bytes(), now, true));
+        api::otp_set_enabled(true);
+        api::otp_save();
+        assert!(!validate(c.as_bytes(), now, true));
+        assert!(!validate(c.as_bytes(), now + 20, true));
+        // and when OTP is switched off with it
+        api::otp_set_enabled(false);
+        api::otp_save();
+        assert!(!validate(c.as_bytes(), now, true));
+        // the next code is fresh
+        assert!(validate(code(&secret, now + 30).as_bytes(), now + 30, true));
+        // a new secret starts without used codes
+        disable_enrollment();
+        let secret = enroll();
+        assert!(validate(code(&secret, now).as_bytes(), now, true));
+    }
+
+    #[test]
+    fn enrollment_validate_and_sessions() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::config::load(b"{}");
+        let secret = enroll();
         assert_eq!(
             start_enrollment("h", "AA:BB:CC", "m"),
             Enrollment::AlreadyActive
         );
-        let secret = uri
-            .split("secret=")
-            .nth(1)
-            .unwrap()
-            .split('&')
-            .next()
-            .unwrap()
-            .to_string();
         assert_eq!(secret.len(), 32);
 
         // a valid code once, not twice
         let now = 1_794_900_000i64;
-        let mut key = [0u8; 32];
-        let n = base32_decode(secret.as_bytes(), &mut key);
-        let code = format!("{:06}", hotp(&key[..n], (now / 30) as u64));
+        let code = code(&secret, now);
         assert!(!validate(code.as_bytes(), now, false));
         assert!(validate(code.as_bytes(), now, true));
         assert!(!validate(code.as_bytes(), now, true));
