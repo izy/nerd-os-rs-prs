@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use rust_core::pool::stratum_v1::connection::{receive_line, send_tracked, Io, Transfer};
+use rust_core::pool::stratum_v1::connection::{
+    receive_line, send_tracked, Io, Transfer, MAX_SEND_STALLS,
+};
 use rust_core::pool::stratum_v1::lines::LineBuffer;
 use rust_core::pool::stratum_v1::session::Session;
 use rust_core::pool::stratum_v1::{method, Message};
@@ -439,7 +441,7 @@ impl Api {
     /// A request that does not fit the 1024 byte request buffer (with its
     /// NUL) is neither sent nor left pending.
     fn send(&self, t: &mut Stub, f: impl FnOnce(&mut Session) -> Vec<u8>) -> bool {
-        send_tracked(t, &self.session, f)
+        send_tracked(t, &self.session, MAX_SEND_STALLS, f)
     }
     fn subscribe(&self, t: &mut Stub, device: &[u8], asic: &[u8]) -> bool {
         self.send(t, |s| s.subscribe(device, asic, VERSION))

@@ -509,18 +509,24 @@ extern "C" {
     ) -> c_int;
 }
 
-const WRITE_TIMEOUT_MS: c_int = 5000;
+pub const WRITE_TIMEOUT_MS: c_int = 5000;
 const READ_TIMEOUT_MS: c_int = 3 * 60 * 1000;
 
-/// An `esp_transport` connection as the [`Wire`].
-pub struct EspWire(EspHandle);
+/// An `esp_transport` connection as the [`Wire`], and how long a write
+/// waits for the socket.
+pub struct EspWire(EspHandle, c_int);
 
 impl EspWire {
     /// # Safety
     /// `t` is a connected transport that stays valid while this value is
     /// used.
     pub unsafe fn new(t: EspHandle) -> Self {
-        Self(t)
+        Self(t, WRITE_TIMEOUT_MS)
+    }
+
+    /// Writes wait at most `ms` for the socket (default [`WRITE_TIMEOUT_MS`]).
+    pub fn write_timeout(self, ms: c_int) -> Self {
+        Self(self.0, ms)
     }
 }
 
@@ -559,7 +565,7 @@ impl Wire for EspWire {
                     self.0,
                     buf[done..].as_ptr() as _,
                     (buf.len() - done) as c_int,
-                    WRITE_TIMEOUT_MS,
+                    self.1,
                 )
             };
             if r <= 0 {

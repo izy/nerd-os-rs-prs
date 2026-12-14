@@ -5,7 +5,10 @@
 //! TCP.
 //!
 //! As before: the lock is held across the whole TCP/TLS connect (a share
-//! submit never sees a half-built transport); `close()` first shuts the
+//! submit never sees a half-built transport). A share submit does not wait
+//! for a connect: it is for one connection (its number from `live()`), is
+//! not sent once another is live (or none), and waits for the lock until its
+//! deadline at most. `close()` first shuts the
 //! socket down without the lock, so a writer blocked in
 //! `esp_transport_write()` fails out and releases it; the Noise keys are
 //! published only after the handshake. The reads (`recv()`, the Noise
@@ -16,8 +19,8 @@
 
 use crate::idf::idf_const;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 
 use crate::config;
 use crate::config::sdkconfig;
@@ -25,12 +28,17 @@ use crate::log::log;
 use crate::pool::stratum_v2::connection::Readiness;
 use crate::pool::stratum_v2::noise::{self, EspWire, Receiver, Sender};
 use crate::pool::stratum_v2::protocol::{parse_frame_header, FrameHeader};
+use crate::util::cutil::now_us;
 
 const TAG: &CStr = c"stratum_transport";
 const NOISE_TAG: &CStr = c"noise_transport";
 
 const CONNECT_TIMEOUT_MS: c_int = 5000;
 const IO_TIMEOUT_MS: c_int = 30000;
+/// How long `abort()` waits for the state lock: it is not held long on a
+/// live connection (its setup requests), and the next failed share tries
+/// again.
+const ABORT_WAIT_US: i64 = 100_000;
 
 idf_const!(TRANSPORT_TIMEOUT: c_int = esp_tcp_transport_err_t_ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT, 0);
 idf_const!(TRANSPORT_CLOSED_BY_FIN: c_int = esp_tcp_transport_err_t_ERR_TCP_TRANSPORT_CONNECTION_CLOSED_BY_FIN, -1);
@@ -108,8 +116,15 @@ mod sys {
     pub unsafe fn esp_transport_read(_: Handle, _: *mut c_char, _: c_int, _: c_int) -> c_int {
         -1
     }
-    pub unsafe fn esp_transport_write(_: Handle, _: *const c_char, _: c_int, _: c_int) -> c_int {
-        -1
+    /// takes nothing in time (and notes the timeout)
+    pub unsafe fn esp_transport_write(
+        _: Handle,
+        _: *const c_char,
+        _: c_int,
+        timeout: c_int,
+    ) -> c_int {
+        WRITES.with(|w| w.borrow_mut().push(timeout));
+        0
     }
     pub unsafe fn esp_transport_poll_write(_: Handle, _: c_int) -> c_int {
         -1
@@ -132,8 +147,15 @@ mod sys {
     pub unsafe fn lwip_setsockopt(_: c_int, _: c_int, _: c_int, _: *const c_void, _: u32) -> c_int {
         -1
     }
-    pub unsafe fn lwip_shutdown(_: c_int, _: c_int) -> c_int {
-        -1
+    std::thread_local! {
+        /// for the tests: the timeouts of the writes
+        pub static WRITES: std::cell::RefCell<Vec<c_int>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// for the tests: the sockets shut down
+        pub static SHUTDOWNS: std::cell::RefCell<Vec<(c_int, c_int)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub unsafe fn lwip_shutdown(sock: c_int, how: c_int) -> c_int {
+        SHUTDOWNS.with(|s| s.borrow_mut().push((sock, how)));
+        0
     }
     pub unsafe fn strerror(_: c_int) -> *const c_char {
         c"error".as_ptr()
@@ -155,6 +177,10 @@ struct State {
     /// `esp_transport_*_set_keep_alive()` keeps this pointer and reads it
     /// inside `esp_transport_connect()`: it lives as long as the transport
     keep_alive: KeepAlive,
+    /// the number of the connection in `t` once it is up (0: none)
+    conn: u32,
+    /// the last number given
+    serial: u32,
 }
 
 pub struct Transport {
@@ -169,6 +195,13 @@ pub struct Transport {
     sock: AtomicI32,
     authority: Mutex<Option<[u8; 32]>>,
     require_auth: AtomicBool,
+    /// the number of the connection share submits may use (0: none:
+    /// closed, connecting, or dropped after a failed submit)
+    live: AtomicU32,
+    /// for the tests: the times [`lock_until`](Self::lock_until) found the
+    /// lock held
+    #[cfg(test)]
+    polls: AtomicU32,
 }
 
 // SAFETY: the raw handle is used under the state lock, or (the blocking
@@ -193,17 +226,61 @@ impl Transport {
                 t: core::ptr::null_mut(),
                 noise_tx: None,
                 keep_alive: KeepAlive::default(),
+                conn: 0,
+                serial: 0,
             }),
             io: RwLock::new(()),
             noise_rx: Mutex::new(None),
             sock: AtomicI32::new(-1),
             authority: Mutex::new(None),
             require_auth: AtomicBool::new(false),
+            live: AtomicU32::new(0),
+            #[cfg(test)]
+            polls: AtomicU32::new(0),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The state lock, waited for while `go_on()`, until `deadline_us` at
+    /// most (a connect holds it for seconds).
+    fn lock_until(
+        &self,
+        deadline_us: i64,
+        go_on: impl Fn() -> bool,
+    ) -> Option<MutexGuard<'_, State>> {
+        while go_on() {
+            match self.state.try_lock() {
+                Ok(s) => return Some(s),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) if now_us() < deadline_us => {
+                    #[cfg(test)]
+                    self.polls.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
+        None
+    }
+
+    /// The number of the connection share submits may use, for
+    /// [`submit`](Self::submit) and [`abort`](Self::abort) (0: none).
+    pub fn live(&self) -> u32 {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// The connection in `s` is up: share submits may use it, under a new
+    /// number.
+    fn go_live(&self, s: &mut State) {
+        if s.t.is_null() {
+            return; // closed meanwhile
+        }
+        s.serial = s.serial.wrapping_add(1).max(1);
+        s.conn = s.serial;
+        self.live.store(s.conn, Ordering::Release);
     }
 
     fn rx(&self) -> std::sync::MutexGuard<'_, Option<Receiver>> {
@@ -222,6 +299,8 @@ impl Transport {
     }
 
     fn close_locked(&self, s: &mut State) {
+        self.live.store(0, Ordering::Release);
+        s.conn = 0;
         s.noise_tx = None; // wipes the key
         if !s.t.is_null() {
             // SAFETY: a non-null handle from a successful *_init(), destroyed
@@ -244,7 +323,30 @@ impl Transport {
         }
     }
 
+    /// Ends connection `conn` from another task than its reader, after a
+    /// share submit on it failed: no more shares go to it, and the socket is
+    /// shut down, so nothing more is sent on it (the line may have gone out
+    /// in part), the reader's next read fails, and its task closes and
+    /// reconnects as after any connection error. False: not done (`conn` is
+    /// not live any more, or the lock was busy).
+    pub fn abort(&self, conn: u32) -> bool {
+        let live = || conn != 0 && self.live() == conn;
+        let Some(s) = self.lock_until(now_us() + ABORT_WAIT_US, live) else {
+            return false;
+        };
+        // under the lock, the socket is this connection's: close_locked()
+        // forgets it (and the number) before the fd can be reused
+        if s.conn != conn || !live() {
+            return false;
+        }
+        self.live.store(0, Ordering::Release);
+        self.shutdown_socket();
+        true
+    }
+
     pub fn close(&self) {
+        // no more share submits
+        self.live.store(0, Ordering::Release);
         // a read blocked on the socket fails out, so the guard comes quickly
         self.shutdown_socket();
         // never together with the state lock (recv_frame() takes them in turn)
@@ -256,6 +358,8 @@ impl Transport {
 
     /// The TCP/TLS connection (under the lock throughout).
     fn connect_plain(&self, host: &CStr, ip: Option<&CStr>, port: u16) -> bool {
+        // no share submit waits for the lock held below
+        self.live.store(0, Ordering::Release);
         self.shutdown_socket();
         let _io = self.freeing();
         let mut s = self.lock();
@@ -372,7 +476,11 @@ impl Transport {
     /// Connects (and for Stratum v2 runs the Noise handshake).
     pub fn connect(&self, host: &CStr, ip: Option<&CStr>, port: u16) -> bool {
         if self.kind != Kind::Noise {
-            return self.connect_plain(host, ip, port);
+            let up = self.connect_plain(host, ip, port);
+            if up {
+                self.go_live(&mut self.lock());
+            }
+            return up;
         }
         let authority = *self.authority.lock().unwrap_or_else(|e| e.into_inner());
         // refuse rather than fall back to an encrypted but unverified channel
@@ -408,7 +516,10 @@ impl Transport {
             return false;
         };
         *self.rx() = Some(cipher.recv);
-        self.lock().noise_tx = Some(cipher.send);
+        let mut s = self.lock();
+        s.noise_tx = Some(cipher.send);
+        self.go_live(&mut s);
+        drop(s);
         log!(
             Info,
             NOISE_TAG,
@@ -419,14 +530,39 @@ impl Transport {
 
     /// Bytes sent, or a negative errno.
     pub fn send(&self, data: &[u8]) -> c_int {
-        let mut s = self.lock();
+        let timeout_ms = match self.kind {
+            Kind::Noise => noise::WRITE_TIMEOUT_MS,
+            _ => IO_TIMEOUT_MS,
+        };
+        self.write_locked(&mut self.lock(), data, timeout_ms)
+    }
+
+    /// As [`send`](Self::send), for a share submit on connection `conn`
+    /// (from [`live`](Self::live)): -ENOTCONN once that is not the live one
+    /// (nothing is sent on another), and the lock and the socket wait until
+    /// `deadline_us` at most (-EAGAIN when it is up).
+    pub fn submit(&self, data: &[u8], conn: u32, deadline_us: i64) -> c_int {
+        let live = || conn != 0 && self.live() == conn;
+        let Some(mut s) = self.lock_until(deadline_us, live) else {
+            return if live() { -EAGAIN } else { -ENOTCONN };
+        };
+        if s.conn != conn || !live() {
+            return -ENOTCONN;
+        }
+        let left_ms = (deadline_us - now_us()).clamp(0, c_int::MAX as i64 * 1000) / 1000;
+        self.write_locked(&mut s, data, left_ms as c_int)
+    }
+
+    /// Writes under the lock, with the socket given at most `timeout_ms` to
+    /// take the data (Stratum v2: the whole frame; a frame not sent whole
+    /// fails).
+    fn write_locked(&self, s: &mut State, data: &[u8], timeout_ms: c_int) -> c_int {
         if self.kind == Kind::Noise {
-            let s = &mut *s;
             let (Some(tx), false) = (s.noise_tx.as_mut(), s.t.is_null()) else {
                 return -EIO;
             };
             // SAFETY: a connected transport; close() needs the lock held here
-            let mut wire = unsafe { EspWire::new(s.t.cast()) };
+            let mut wire = unsafe { EspWire::new(s.t.cast()) }.write_timeout(timeout_ms);
             return if tx.send(&mut wire, data) {
                 data.len() as c_int
             } else {
@@ -443,7 +579,7 @@ impl Transport {
                 s.t,
                 data.as_ptr() as *const c_char,
                 data.len() as c_int,
-                IO_TIMEOUT_MS,
+                timeout_ms,
             )
         };
         if r < 0 {
@@ -558,5 +694,149 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// For the tests of the transport's users.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Connected on socket 7 (the stubs never use the handle): the
+    /// connection's number.
+    pub fn connected(t: &Transport) -> u32 {
+        let mut s = t.lock();
+        s.t = core::ptr::NonNull::<c_void>::dangling().as_ptr();
+        t.sock.store(7, Ordering::Release);
+        t.go_live(&mut s);
+        t.live()
+    }
+
+    /// The timeouts of the writes of this thread.
+    pub fn writes() -> Vec<c_int> {
+        sys::WRITES.with(|w| w.borrow().clone())
+    }
+
+    /// The sockets this thread shut down: (socket, how).
+    pub fn shutdowns() -> Vec<(c_int, c_int)> {
+        sys::SHUTDOWNS.with(|s| s.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    use std::thread::{Scope, ScopedJoinHandle};
+    use std::time::Duration;
+
+    /// What a call on another task did: its result, how long it took, its
+    /// writes and its shutdowns.
+    struct Done<T> {
+        ret: T,
+        took: Duration,
+        writes: Vec<c_int>,
+        shutdowns: Vec<(c_int, c_int)>,
+    }
+
+    /// `f` on another task (the ASIC result task's share submit).
+    fn spawn<'scope, T: Send + 'scope>(
+        scope: &'scope Scope<'scope, '_>,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> ScopedJoinHandle<'scope, Done<T>> {
+        scope.spawn(|| {
+            let start = std::time::Instant::now();
+            let ret = f();
+            Done {
+                ret,
+                took: start.elapsed(),
+                writes: writes(),
+                shutdowns: shutdowns(),
+            }
+        })
+    }
+
+    #[test]
+    fn a_failed_submit_shuts_the_socket_down_once_it_is_ours() {
+        let t = Transport::new(Kind::Tcp);
+        let conn = connected(&t);
+        assert_ne!(conn, 0);
+        // a share waits until its deadline, other writes the transport's
+        // timeout
+        let deadline = now_us() + 2_000_000;
+        assert_eq!(t.submit(b"share", conn, deadline), -EAGAIN);
+        assert_eq!(t.send(b"setup"), -EAGAIN);
+        let w = writes();
+        assert!((1900..=2000).contains(&w[0]), "{w:?}");
+        assert_eq!(w[1], IO_TIMEOUT_MS);
+
+        // the reader's read fails, its task reconnects; no more shares go
+        // to the connection
+        assert!(t.abort(conn));
+        assert_eq!(shutdowns(), [(7, SHUT_RDWR)]);
+        assert_eq!(t.submit(b"share", conn, deadline), -ENOTCONN);
+        assert_eq!(writes().len(), 2);
+        assert!(!t.abort(conn));
+        t.close();
+        assert_eq!(shutdowns().len(), 2);
+
+        // a new connection (maybe on the same socket number): a share for
+        // the old one is not sent on it, and its failure leaves it alone
+        let new = connected(&t);
+        assert_ne!(new, conn);
+        assert_eq!(t.submit(b"share", conn, deadline), -ENOTCONN);
+        assert!(!t.abort(conn));
+        assert_eq!(writes().len(), 2);
+        assert_eq!(shutdowns().len(), 2);
+        t.close();
+        assert!(!t.abort(new));
+    }
+
+    #[test]
+    fn a_share_does_not_wait_for_a_connect() {
+        let t = Transport::new(Kind::Tcp);
+        let conn = connected(&t);
+        std::thread::scope(|scope| {
+            // the lock held (a write of the connection task): the share
+            // waits for it until its deadline, and sends nothing
+            let s = t.lock();
+            let d = spawn(scope, || t.submit(b"share", conn, now_us() + 50_000));
+            let d = d.join().unwrap();
+            assert_eq!(d.ret, -EAGAIN);
+            assert!(d.took >= Duration::from_millis(45), "{:?}", d.took);
+            assert!(d.took < Duration::from_secs(1), "{:?}", d.took);
+            assert!(d.writes.is_empty() && d.shutdowns.is_empty());
+            let d = spawn(scope, || t.abort(conn)).join().unwrap();
+            assert!(!d.ret);
+            assert!(d.took >= Duration::from_millis(90), "{:?}", d.took);
+            assert!(d.writes.is_empty() && d.shutdowns.is_empty());
+            drop(s);
+
+            // a reconnect starts (it holds the lock across the connect)
+            // while the share waits for the lock: it waits no more
+            let s = t.lock();
+            let polls = t.polls.load(Ordering::Relaxed);
+            let share = spawn(scope, || t.submit(b"share", conn, now_us() + 10_000_000));
+            while t.polls.load(Ordering::Relaxed) == polls && !share.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // it waits for the lock (it did not return before)
+            assert!(t.polls.load(Ordering::Relaxed) > polls);
+            t.live.store(0, Ordering::Release);
+            let d = share.join().unwrap();
+            assert_eq!(d.ret, -ENOTCONN);
+            assert!(d.took < Duration::from_secs(5), "{:?}", d.took);
+            assert!(d.writes.is_empty() && d.shutdowns.is_empty());
+            // started during the connect: at once
+            let d = spawn(scope, || t.submit(b"share", conn, now_us() + 10_000_000));
+            let d = d.join().unwrap();
+            assert_eq!(d.ret, -ENOTCONN);
+            assert!(d.took < Duration::from_secs(1), "{:?}", d.took);
+            assert!(d.writes.is_empty() && d.shutdowns.is_empty());
+            drop(s);
+        });
+        assert!(writes().is_empty());
+        assert!(shutdowns().is_empty());
     }
 }

@@ -6,7 +6,8 @@
 //! Behaviour notes:
 //! * a stop or reconnect request is noticed on every receive timeout, not
 //!   only when the pool sends a line,
-//! * a send gives up after [`MAX_SEND_STALLS`] attempts without progress.
+//! * a send gives up after [`MAX_SEND_STALLS`] attempts without progress,
+//!   a share submit after one ([`submit`]).
 
 use super::lines::LineBuffer;
 use super::session::Session;
@@ -17,6 +18,9 @@ const TAG: &core::ffi::CStr = c"stratum_api";
 /// Consecutive sends without progress (each a transport timeout of 30 s on
 /// the device) before a send fails.
 pub const MAX_SEND_STALLS: u32 = 3;
+/// The same for a share submit: it runs on the ASIC result task, which must
+/// not wait for a pool that stopped reading.
+pub const SUBMIT_STALLS: u32 = 1;
 /// Pause between retries, as in the C++ code.
 const RETRY_DELAY_MS: u32 = 10;
 /// A pool that sends no line for this long is dropped, as a receive error:
@@ -92,8 +96,9 @@ fn loggable(data: &[u8]) -> Vec<u8> {
     masked.strip_suffix(b"\n").unwrap_or(&masked).to_vec()
 }
 
-/// Sends all of `data`; false on an error or after too many stalls.
-pub fn send_all(io: &mut impl Io, data: &[u8]) -> bool {
+/// Sends all of `data`; false on an error or after `max_stalls` consecutive
+/// sends without progress.
+pub fn send_all(io: &mut impl Io, data: &[u8], max_stalls: u32) -> bool {
     log!(
         Info,
         TAG,
@@ -114,7 +119,7 @@ pub fn send_all(io: &mut impl Io, data: &[u8]) -> bool {
             }
             t if t.retryable() => {
                 stalls += 1;
-                if stalls >= MAX_SEND_STALLS {
+                if stalls >= max_stalls {
                     log!(
                         Error,
                         TAG,
@@ -221,7 +226,7 @@ pub enum Exit {
 /// Requests longer than this were rejected by the C++ request buffer.
 const REQUEST_LIMIT: usize = 1023;
 
-fn send_request(io: &mut impl Io, request: Vec<u8>) -> bool {
+fn send_request(io: &mut impl Io, request: Vec<u8>, max_stalls: u32) -> bool {
     if request.len() > REQUEST_LIMIT {
         log!(
             Error,
@@ -231,14 +236,15 @@ fn send_request(io: &mut impl Io, request: Vec<u8>) -> bool {
         );
         return false;
     }
-    send_all(io, &request)
+    send_all(io, &request, max_stalls)
 }
 
-/// Formats a request in the session and sends it; a request that is not sent
-/// for being too long is not left pending.
+/// Formats a request in the session and sends it ([`send_all`]); a request
+/// that is not sent for being too long is not left pending.
 pub fn send_tracked(
     io: &mut impl Io,
     session: &std::sync::Mutex<Session>,
+    max_stalls: u32,
     request: impl FnOnce(&mut Session) -> Vec<u8>,
 ) -> bool {
     let bytes = {
@@ -250,7 +256,63 @@ pub fn send_tracked(
         bytes
     };
     // not under the lock: the connection task parses while a share is sent
-    send_request(io, bytes)
+    send_request(io, bytes, max_stalls)
+}
+
+/// What a share submit did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submitted {
+    Sent,
+    /// not sent (too long, or no socket), the connection as it was
+    NotSent,
+    /// the socket failed, or took nothing (or part of the line) in one
+    /// transport timeout: the pool may have stopped reading, and later
+    /// shares would wait the same. The caller drops the connection.
+    ConnectionFailed,
+}
+
+/// Sends a share (`mining.submit`, formatted by `request`) from the ASIC
+/// result task: at most one transport timeout without progress
+/// ([`SUBMIT_STALLS`]), not [`MAX_SEND_STALLS`].
+pub fn submit(
+    io: &mut impl Io,
+    session: &std::sync::Mutex<Session>,
+    request: impl FnOnce(&mut Session) -> Vec<u8>,
+) -> Submitted {
+    let mut io = Watched { io, failed: false };
+    if send_tracked(&mut io, session, SUBMIT_STALLS, request) {
+        Submitted::Sent
+    } else if io.failed {
+        Submitted::ConnectionFailed
+    } else {
+        Submitted::NotSent
+    }
+}
+
+/// A socket that notes a send without progress or with an error.
+struct Watched<'a, I> {
+    io: &'a mut I,
+    failed: bool,
+}
+
+impl<I: Io> Io for Watched<'_, I> {
+    fn send(&mut self, data: &[u8]) -> Transfer {
+        let t = self.io.send(data);
+        self.failed |= !matches!(t, Transfer::Bytes(_));
+        t
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Transfer {
+        self.io.recv(buf)
+    }
+    fn is_connected(&mut self) -> bool {
+        self.io.is_connected()
+    }
+    fn delay_ms(&mut self, ms: u32) {
+        self.io.delay_ms(ms)
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.io.now_ms()
+    }
 }
 
 /// The connection loop: sends the setup requests, then hands every line to
@@ -268,8 +330,9 @@ pub fn run(
 
     // subscribe (ID 1), configure (2), authorize (3), suggest_difficulty (4),
     // optionally extranonce.subscribe (5); each formatted right before sending
-    let send =
-        |io: &mut _, request: &dyn Fn(&mut Session) -> Vec<u8>| send_tracked(io, session, request);
+    let send = |io: &mut _, request: &dyn Fn(&mut Session) -> Vec<u8>| {
+        send_tracked(io, session, MAX_SEND_STALLS, request)
+    };
     let sent = send(io, &|s| {
         s.subscribe(setup.device, setup.asic, setup.version)
     }) && send(io, &|s| s.configure_version_rolling())
@@ -628,17 +691,17 @@ mod tests {
             Transfer::Bytes(2),
             Transfer::Zero,
         ]);
-        assert!(send_all(&mut io, b"0123456789"));
+        assert!(send_all(&mut io, b"0123456789", MAX_SEND_STALLS));
         assert_eq!(io.sent, b"0123456789");
 
         // No endless retry.
         let mut io = FakeIo::default();
         io.send_script
             .extend([Transfer::Error(EAGAIN); MAX_SEND_STALLS as usize]);
-        assert!(!send_all(&mut io, b"abc"));
+        assert!(!send_all(&mut io, b"abc", MAX_SEND_STALLS));
         let mut io = FakeIo::default();
         io.send_script.push_back(Transfer::Error(104));
-        assert!(!send_all(&mut io, b"abc"));
+        assert!(!send_all(&mut io, b"abc", MAX_SEND_STALLS));
     }
 
     #[test]
@@ -646,15 +709,72 @@ mod tests {
         let session = std::sync::Mutex::new(Session::default());
         let mut io = FakeIo::default();
         let long = vec![b'x'; 2000];
-        assert!(!send_tracked(&mut io, &session, |s| {
+        assert!(!send_tracked(&mut io, &session, MAX_SEND_STALLS, |s| {
             s.submit(&long, b"j", b"00", 1, 2, 3)
         }));
         assert!(io.sent.is_empty());
         // the ID was given back
-        assert!(send_tracked(&mut io, &session, |s| {
+        assert!(send_tracked(&mut io, &session, MAX_SEND_STALLS, |s| {
             s.submit(b"u", b"j", b"00", 1, 2, 3)
         }));
         assert!(io.sent.starts_with(b"{\"id\": 1,"));
+    }
+
+    #[test]
+    fn a_share_waits_for_the_socket_once() {
+        let session = std::sync::Mutex::new(Session::default());
+        let share = |s: &mut Session| s.submit(b"u", b"j", b"00", 1, 2, 3);
+        let mut io = FakeIo::default();
+        assert_eq!(submit(&mut io, &session, share), Submitted::Sent);
+        assert!(io.sent.starts_with(b"{\"id\": 1,"));
+
+        // the socket takes nothing in one timeout: no second wait, and the
+        // connection is to be dropped
+        let mut io = FakeIo::default();
+        io.send_script
+            .extend([Transfer::Error(EAGAIN), Transfer::Zero]);
+        assert_eq!(
+            submit(&mut io, &session, share),
+            Submitted::ConnectionFailed
+        );
+        assert_eq!(io.send_script, [Transfer::Zero]);
+        // or part of the line, or fails
+        let mut io = FakeIo::default();
+        io.send_script.extend([Transfer::Bytes(5), Transfer::Zero]);
+        assert_eq!(
+            submit(&mut io, &session, share),
+            Submitted::ConnectionFailed
+        );
+        assert_eq!(io.sent.len(), 5);
+        let mut io = FakeIo::default();
+        io.send_script.push_back(Transfer::Error(104));
+        assert_eq!(
+            submit(&mut io, &session, share),
+            Submitted::ConnectionFailed
+        );
+        // partial writes that go on are fine
+        let mut io = FakeIo::default();
+        io.send_script
+            .extend([Transfer::Bytes(5), Transfer::Bytes(5)]);
+        assert_eq!(submit(&mut io, &session, share), Submitted::Sent);
+
+        // not sent, with the connection as it was: too long, or no socket
+        let mut io = FakeIo::default();
+        let long = vec![b'x'; 2000];
+        let too_long = |s: &mut Session| s.submit(&long, b"j", b"00", 1, 2, 3);
+        assert_eq!(submit(&mut io, &session, too_long), Submitted::NotSent);
+        let mut io = FakeIo {
+            disconnected_after_timeouts: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(submit(&mut io, &session, share), Submitted::NotSent);
+        assert!(io.sent.is_empty());
+
+        // the setup requests (connection task) still get three
+        let mut io = FakeIo::default();
+        io.send_script
+            .extend([Transfer::Error(EAGAIN); MAX_SEND_STALLS as usize - 1]);
+        assert!(send_all(&mut io, b"abc", MAX_SEND_STALLS));
     }
 
     #[test]

@@ -518,7 +518,12 @@ impl Task {
                 // mining.submit takes the rolled bits (delta), not the version
                 let delta = version_rolled ^ version_base;
                 let user = lock(&self.config).user.clone();
-                v1::send_tracked(&mut TIo(self.transport(&proto)), session, |s| {
+                let t = self.transport(&proto);
+                let Some(conn) = self.submit_conn(t) else {
+                    return;
+                };
+                let mut io = TIo::submit(t, conn, submit_deadline_us());
+                let sent = v1::submit(&mut io, session, |s| {
                     s.submit(
                         user.to_bytes(),
                         job_id.to_bytes(),
@@ -528,6 +533,9 @@ impl Task {
                         delta,
                     )
                 });
+                if sent == v1::Submitted::ConnectionFailed {
+                    self.submit_failed(t, conn);
+                }
             }
             Proto::Gbt { session, node, .. } => {
                 let (ip, port) = lock(node).clone();
@@ -575,10 +583,9 @@ impl Task {
                 session,
                 last_submit_us,
             } => {
-                if !noise.is_secured() {
-                    log!(Error, self.tag, "Cannot submit share: no connection");
+                let Some(conn) = self.submit_conn(noise) else {
                     return;
-                }
+                };
                 // the session picks extended or standard and counts the
                 // sequence number
                 let frame = lock(session).submit(
@@ -595,26 +602,105 @@ impl Task {
                 *lock(last_submit_us) = now_us();
                 // through the transport: its lock protects the Noise keys
                 // against a concurrent close()
-                if noise.send(&frame) != frame.len() as c_int {
+                if noise.submit(&frame, conn, submit_deadline_us()) != frame.len() as c_int {
                     log!(Error, self.tag, "Failed to send share");
+                    // a frame not sent (its nonce used) or sent in part
+                    // leaves the channel out of step
+                    self.submit_failed(noise, conn);
                 }
             }
         }
     }
+
+    /// The connection a share goes to: the one up now, once set up. A
+    /// reconnect since the share's check makes a new connection live before
+    /// its subscribe (Stratum v2: its channel); `connected`, cleared when
+    /// the old one ended, is set again at the new one's first work. Read
+    /// after the connection, it is that connection's. Lock-free: a connect
+    /// holds the transport's lock for seconds.
+    fn submit_conn(&self, transport: &Transport) -> Option<u32> {
+        let conn = transport.live();
+        if conn == 0 || !self.connected.load(Acquire) {
+            log!(Error, self.tag, "Cannot submit share: no connection");
+            return None;
+        }
+        Some(conn)
+    }
+
+    /// A share submit failed on connection `conn`: the pool may have stopped
+    /// reading. It is dropped, so the stratum task reconnects (as after any
+    /// connection error) and the next shares don't wait the same.
+    fn submit_failed(&self, transport: &Transport, conn: u32) {
+        if transport.abort(conn) {
+            log!(
+                Error,
+                self.tag,
+                "Share not sent, the pool takes no data: dropping the connection"
+            );
+        } else if transport.live() == conn {
+            log!(
+                Warn,
+                self.tag,
+                "Share not sent: the connection is busy, not dropped"
+            );
+        } else {
+            log!(Warn, self.tag, "Share not sent: the connection is gone");
+        }
+    }
 }
 
-/// The transport as the socket of the Stratum v1 loop.
-struct TIo<'a>(&'a Transport);
+/// The longest a share submit waits for the socket to take it, once: it runs
+/// on the ASIC result task, which also reads the chips' other results (and on
+/// some boards their temperatures), and the other pool's shares wait behind
+/// it. A working connection takes a share at once: lwIP makes a write wait
+/// only while 8 segments sent before it (shares) still wait for the pool's
+/// ACK (`TCP_SNDQUEUELOWAT` of the 5760 byte send buffer).
+const SUBMIT_TIMEOUT_MS: c_int = 2000;
+
+/// When a share submit started now must be sent ([`SUBMIT_TIMEOUT_MS`]), on
+/// the transport's clock.
+fn submit_deadline_us() -> i64 {
+    crate::util::cutil::now_us() + SUBMIT_TIMEOUT_MS as i64 * 1000
+}
+
+/// The transport as the socket of the Stratum v1 loop, or of one share
+/// submit.
+struct TIo<'a> {
+    t: &'a Transport,
+    /// a share submit: its connection, and when its time is up
+    submit: Option<(u32, i64)>,
+}
+
+impl<'a> TIo<'a> {
+    fn new(t: &'a Transport) -> Self {
+        TIo { t, submit: None }
+    }
+
+    /// For a share on connection `conn`, sent by `deadline_us` or not at all.
+    fn submit(t: &'a Transport, conn: u32, deadline_us: i64) -> Self {
+        TIo {
+            t,
+            submit: Some((conn, deadline_us)),
+        }
+    }
+}
 
 impl Io for TIo<'_> {
     fn send(&mut self, data: &[u8]) -> Transfer {
-        Transfer::from_raw(self.0.send(data))
+        Transfer::from_raw(match self.submit {
+            Some((conn, deadline_us)) => self.t.submit(data, conn, deadline_us),
+            None => self.t.send(data),
+        })
     }
     fn recv(&mut self, buf: &mut [u8]) -> Transfer {
-        Transfer::from_raw(self.0.recv(buf))
+        Transfer::from_raw(self.t.recv(buf))
     }
     fn is_connected(&mut self) -> bool {
-        self.0.is_connected()
+        match self.submit {
+            // no lock: a connect holds it for seconds
+            Some((conn, _)) => self.t.live() == conn,
+            None => self.t.is_connected(),
+        }
     }
     fn delay_ms(&mut self, ms: u32) {
         delay_ms(ms)
@@ -772,7 +858,7 @@ impl Ctx {
             session,
         };
         v1::run(
-            &mut TIo(t.transport(&self.proto)),
+            &mut TIo::new(t.transport(&self.proto)),
             &mut hooks,
             &setup,
             session,
@@ -2122,6 +2208,22 @@ mod tests {
         }
         assert!(!t1.stop.load(Acquire) && !t0.stop.load(Acquire));
         assert_eq!(m.selected(), 1);
+    }
+
+    #[test]
+    fn a_share_is_not_sent_before_a_new_connection_is_set_up() {
+        use crate::pool::stratum_transport::testing;
+        let t = Task::new(1, PoolConfig::load(1));
+        let proto = t.proto();
+        // a reconnect since the share passed submit_share()'s check: the
+        // new connection is up, its subscribe not sent yet
+        testing::connected(t.transport(&proto));
+        t.submit(c"1", c"00000000", 0, 0, 0, 0);
+        assert!(testing::writes().is_empty());
+        // its first work arrived
+        t.connected.store(true, Release);
+        t.submit(c"1", c"00000000", 0, 0, 0, 0);
+        assert_eq!(testing::writes().len(), 1);
     }
 
     #[test]
