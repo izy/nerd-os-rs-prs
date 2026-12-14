@@ -145,6 +145,14 @@ Not tested: a router that announces no NTP server with the checkbox on
 (then the public pool), and a DHCP renewal that changes the server while
 running.
 
+## OTP: a used code stays used after the OTP settings are saved
+
+Saving the OTP settings (`PATCH /api/v2/otp`) no longer clears the
+record of used codes, so a code used once can't be used again in its
+window after the save. Host tests only; needs a board with OTP on: use a
+code, save the OTP settings with it, then try the same code again within
+90 s (refused).
+
 ## No regulator faults while shut down
 
 A shut-down miner no longer checks its regulator, as during a pause, so
