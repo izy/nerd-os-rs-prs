@@ -3,7 +3,8 @@
 //! example): every A question is answered with the access point's address,
 //! so that phones and laptops on the access point open the setup page. The
 //! queries come from any client of the open access point. The server
-//! task (port of the rest of `dns_server.c`) answers on UDP port 53.
+//! task (port of the rest of `dns_server.c`) answers on UDP port 53, only
+//! while the access point is up.
 //!
 //! Behaviour notes:
 //! - the reply holds header, questions and answers only; additional records
@@ -138,6 +139,18 @@ fn ap_ip() -> Option<[u8; 4]> {
     None
 }
 
+/// The reply to a query that reached the server: only while the access point
+/// is up. It is switched off for good with the first IP, but the server
+/// stays bound to every interface and the access point's interface keeps its
+/// address: it would answer every query from the LAN (with replies larger
+/// than the query).
+fn answer(req: &[u8], ap_active: bool, ap_ip: Option<[u8; 4]>) -> Option<Vec<u8>> {
+    if !ap_active {
+        return None;
+    }
+    reply(req, ap_ip?)
+}
+
 fn serve() {
     use std::net::UdpSocket;
     loop {
@@ -160,7 +173,9 @@ fn serve() {
                     break;
                 }
             };
-            let Some(r) = ap_ip().and_then(|ip| reply(&buf[..len], ip)) else {
+            let ap_active = crate::net::netmgr::ap_active();
+            let ip = if ap_active { ap_ip() } else { None };
+            let Some(r) = answer(&buf[..len], ap_active, ip) else {
                 continue;
             };
             if r.len() > REPLY_MAX {
@@ -236,6 +251,16 @@ mod tests {
             &r[q.len()..],
             &[0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 168, 4, 1]
         );
+    }
+
+    #[test]
+    fn answered_only_while_the_access_point_is_up() {
+        let q = query(1, 0x0100, &[("example.com", 1)], &[], 0);
+        assert!(answer(&q, true, Some(IP)).is_some());
+        assert_eq!(answer(&q, true, Some(IP)), reply(&q, IP));
+        // off (its interface keeps the address), or no address yet
+        assert_eq!(answer(&q, false, Some(IP)), None);
+        assert_eq!(answer(&q, true, None), None);
     }
 
     #[test]
