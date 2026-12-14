@@ -86,6 +86,15 @@ Still to test:
   freeing them when the driver refuses to uninstall. Needs a W5500 that fails
   after the driver install, for example a missing interrupt line.
 
+## WiFi: 32-byte SSID and 64-digit hex PSK
+
+The station config now keeps an SSID of 32 bytes and a password of 64
+characters (a hex PSK) whole; before, they were cut to 31 and 63. Host
+tests only; needs an access point with a 32-character SSID, and one set
+up with a 64-digit hex PSK (the miner given the PSK as its password):
+the miner connects to both, and a normal 8–63 character password still
+works.
+
 ## Display screens in Rust
 
 The screens of the display (formerly `main/displays/ui.cpp`) are built in Rust (`src/display/ui.rs` on the LVGL layer `src/display/lvgl.rs`); the C++ driver keeps the panel, the LVGL task, the buttons and the screen state machine.
