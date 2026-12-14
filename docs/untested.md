@@ -86,6 +86,18 @@ Still to test:
   freeing them when the driver refuses to uninstall. Needs a W5500 that fails
   after the driver install, for example a missing interrupt line.
 
+## Ethernet: a lost DHCP lease falls back to WiFi
+
+When the Ethernet address is lost with the cable still in
+(`IP_EVENT_ETH_LOST_IP`, 120 s after the lease ran out), WiFi is now
+restarted as the fallback, as when the link goes down; before, the miner
+stayed offline. Host tests only; needs a board with the W5500 and WiFi
+configured: stop the DHCP server (or give a very short lease and then
+block DHCP) with the cable in. About 120 s after the lease ends the log
+shows "ETH LOST IP", WiFi connects and the pools reconnect over it; once
+DHCP answers again, Ethernet gets its lease and WiFi is stopped. Pulling
+the cable still falls back as before.
+
 ## Display screens in Rust
 
 The screens of the display (formerly `main/displays/ui.cpp`) are built in Rust (`src/display/ui.rs` on the LVGL layer `src/display/lvgl.rs`); the C++ driver keeps the panel, the LVGL task, the buttons and the screen state machine.
