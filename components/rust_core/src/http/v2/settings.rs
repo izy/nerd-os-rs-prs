@@ -208,6 +208,10 @@ pub fn settings_v2(doc: &Json) -> Vec<Write> {
 
     out.num(S::PoolMode, 0, uint(f("poolMode"), 1));
     out.num(S::PoolBalance, 0, uint(f("poolBalance"), 0xffff));
+    // before the pools: a password in the same body wins
+    if boolean(f("swapPoolPasswords")) == Some(true) {
+        out.bool(S::SwapPoolPasswords, 0, Some(true));
+    }
     if let Some(pools) = f("pools").as_array() {
         for (i, pool) in pools.iter().take(2).enumerate() {
             let i = i as i32;

@@ -388,6 +388,8 @@ Accepts the same structure as `GET /api/v2/settings`. Pool settings use the `poo
 }
 ```
 
+`swapPoolPasswords: true` makes the stored passwords of the two pools change places, for a client that swaps the pools without knowing their passwords. A `password` in the same request is applied after it.
+
 **Response**: `200 OK` (empty body). Device subsystems are automatically reloaded after saving.
 
 ---

@@ -3,7 +3,7 @@
 //! goes to its NVS key, per pool or fan channel where it has an index. The
 //! config is reached through [`Store`] (a recording one in the tests).
 
-use crate::config;
+use crate::config::{self, sdkconfig as k};
 use crate::http::settings::{Setting, Write};
 use crate::util::ajson::{Json, Num};
 
@@ -21,6 +21,7 @@ pub trait Store {
     /// None stores null (a NULL string)
     fn set_str(&mut self, key: &[u8], v: Option<&[u8]>);
     fn get_u16(&mut self, key: &[u8], def: u16) -> u16;
+    fn get_str(&mut self, key: &[u8], def: &str) -> Vec<u8>;
 }
 
 /// The firmware's config.
@@ -38,6 +39,9 @@ impl Store for Config {
     }
     fn get_u16(&mut self, key: &[u8], def: u16) -> u16 {
         config::get_u16(key, def)
+    }
+    fn get_str(&mut self, key: &[u8], def: &str) -> Vec<u8> {
+        config::get_str(key).unwrap_or_else(|| def.into())
     }
 }
 
@@ -129,6 +133,12 @@ pub fn apply(w: &Write, applied: &mut Applied, pid_use_max: bool, s: &mut impl S
         GbtBlockSize => s.set_u16(pool(b"gbt_blk_kb", b"fb_gbt_blk_kb"), u16v),
         NtpDhcp => s.set_u16(b"ntp_dhcp", b),
         HeaderInfo => s.set_u16(b"hdr_info", b),
+        SwapPoolPasswords => {
+            let primary = s.get_str(b"stratumpass", k::STRATUM_PW);
+            let fallback = s.get_str(b"fbstratumpass", k::STRATUM_FALLBACK_PW);
+            s.set_str(b"stratumpass", Some(&fallback));
+            s.set_str(b"fbstratumpass", Some(&primary));
+        }
         // CAN node commands go to the node, not the config
         CanFrequency | CanVoltage | CanFan | CanDisplay => {}
         // coinbase verification: remember whether it changed, to re-run it
@@ -192,6 +202,9 @@ mod tests {
         fn get_u16(&mut self, _: &[u8], def: u16) -> u16 {
             def
         }
+        fn get_str(&mut self, _: &[u8], def: &str) -> Vec<u8> {
+            def.into()
+        }
     }
 
     fn w(setting: Setting, index: i32, num: u32, text: Option<&[u8]>) -> Write {
@@ -244,6 +257,39 @@ mod tests {
                 "fb_cb_vfy_frc=u16:1",
                 "hostname=s:"
             ]
+        );
+    }
+    /// The web UI's "Swap pools": it does not know the stored passwords.
+    #[test]
+    fn swapped_pools_take_their_passwords_along() {
+        let _g = config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let patch = |body: &[u8]| {
+            let parse = crate::http::v2::settings::settings_v2;
+            assert!(apply_body(
+                body,
+                parse,
+                &mut Applied::default(),
+                &mut Config
+            ));
+            let get = |k| String::from_utf8(config::get_str(k).unwrap()).unwrap();
+            (get(b"stratumpass"), get(b"fbstratumpass"))
+        };
+        let own = |a: &str, b: &str| (a.to_string(), b.to_string());
+        config::load(br#"{"stratumpass":"one","fbstratumpass":"two"}"#);
+        assert_eq!(patch(br#"{"swapPoolPasswords":true}"#), own("two", "one"));
+        assert_eq!(patch(br#"{"swapPoolPasswords":false}"#), own("two", "one"));
+        // a new password in the same body belongs to the pool it is given for
+        assert_eq!(
+            patch(br#"{"pools":[{},{"password":"new"}],"swapPoolPasswords":true}"#),
+            own("one", "new")
+        );
+        // none stored: the defaults change places
+        config::load(b"{}");
+        assert_eq!(
+            patch(br#"{"swapPoolPasswords":true}"#),
+            own(k::STRATUM_FALLBACK_PW, k::STRATUM_PW)
         );
     }
 }

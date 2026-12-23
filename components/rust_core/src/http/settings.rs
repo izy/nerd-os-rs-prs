@@ -89,6 +89,8 @@ pub enum Setting {
     GbtBlockSize = 67,
     NtpDhcp = 68,
     HeaderInfo = 69,
+    /// the stored passwords of the two pools change places
+    SwapPoolPasswords = 70,
 }
 
 /// A value for a setter: numbers and bools as `num`, strings as `text`

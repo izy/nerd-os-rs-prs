@@ -639,6 +639,9 @@ mod tests {
         fn get_u16(&mut self, _: &[u8], def: u16) -> u16 {
             def
         }
+        fn get_str(&mut self, _: &[u8], def: &str) -> Vec<u8> {
+            def.into()
+        }
     }
 
     #[test]

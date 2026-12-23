@@ -55,6 +55,9 @@ impl Store for Log<'_> {
     fn get_u16(&mut self, _: &[u8], def: u16) -> u16 {
         def
     }
+    fn get_str(&mut self, _: &[u8], def: &str) -> Vec<u8> {
+        def.into()
+    }
 }
 
 /// As the handlers (settings_apply): invalid JSON applies nothing. The

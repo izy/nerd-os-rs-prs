@@ -93,6 +93,8 @@ export class EditComponent implements OnInit {
   public otpEnabled = false;
   public hasCanExtension = false;
   private pendingTotp: string | undefined;
+  /** the pools were swapped: on saving, the device swaps their passwords too */
+  private swapPasswords = false;
 
   private asicFrequencyValues: number[] = [];
   private asicVoltageValues: number[] = [];
@@ -175,6 +177,7 @@ export class EditComponent implements OnInit {
       .pipe(this.loadingService.lockUIUntilComplete())
       .subscribe((info: ISettingsV2) => {
         this.originalSettings = structuredClone(info);
+        this.swapPasswords = false;
 
         this.originalSettings["poolMode"] = info.poolMode ?? 0;
         this.originalSettings["stratumProtocol"] = info.pools?.[0]?.protocol ?? 0;
@@ -602,6 +605,7 @@ export class EditComponent implements OnInit {
       poolBalance: f.poolBalance,
       stratumKeep: f.stratumKeep ? 1 : 0,
       pools: [pool0, pool1],
+      swapPoolPasswords: this.swapPasswords,
       // Fans
       fans,
       invertFanPolarity: !!f.invertFanPolarity,
@@ -827,6 +831,7 @@ export class EditComponent implements OnInit {
       .subscribe({
         next: () => {
           this.savedProfile = saving;
+          this.swapPasswords = false;
           this.toastrService.success('Success!', 'Saved.');
         },
         error: (err: HttpErrorResponse) => {
@@ -879,6 +884,7 @@ export class EditComponent implements OnInit {
       ['coinbaseVerifyMode',      'fallbackCoinbaseVerifyMode'],
       ['coinbaseMaxFee',          'fallbackCoinbaseMaxFee'],
       ['coinbaseVerifyForce',     'fallbackCoinbaseVerifyForce'],
+      ['gbtBlockSize',            'fallbackGbtBlockSize'],
     ];
 
     const get = (k: string) => this.form.get(k)?.value;
@@ -889,6 +895,8 @@ export class EditComponent implements OnInit {
       set(ka, get(kb));
       set(kb, tmp);
     }
+    // the stored passwords are not known here (shown as *****)
+    this.swapPasswords = !this.swapPasswords;
   }
 
   public scanWifi(dialog: TemplateRef<any>): void {
