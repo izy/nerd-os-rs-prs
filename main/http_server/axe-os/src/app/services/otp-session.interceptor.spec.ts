@@ -50,4 +50,21 @@ describe('OtpSessionInterceptor', () => {
     expect(req.request.headers.has('X-OTP-Session')).toBeFalse();
     req.flush({});
   });
+
+  it('drops the session when this device rejects it', () => {
+    otpAuth.clearSession.calls.reset();
+    http.get('/api/v2/settings').subscribe({ error: () => { } });
+
+    httpMock.expectOne('/api/v2/settings').flush('', { status: 401, statusText: 'Unauthorized' });
+    expect(otpAuth.clearSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the session when another miner rejects a request', () => {
+    otpAuth.clearSession.calls.reset();
+    http.get('http://192.168.77.5/api/v2/settings').subscribe({ error: () => { } });
+
+    httpMock.expectOne('http://192.168.77.5/api/v2/settings')
+      .flush('', { status: 401, statusText: 'Unauthorized' });
+    expect(otpAuth.clearSession).not.toHaveBeenCalled();
+  });
 });

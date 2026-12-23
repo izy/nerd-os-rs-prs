@@ -755,9 +755,11 @@ export class EditComponent implements OnInit {
     )
       .pipe(
         switchMap(({ totp }: EnsureOtpResult) =>
-          this.systemService.restart("", totp).pipe(
+          this.systemService.restart(this.uri, totp).pipe(
             // drop session on reboot
-            tap(() => this.otpAuth.clearSession()),
+            tap(() => {
+              if (this.otpAuth.isOwnDevice(this.uri)) this.otpAuth.clearSession();
+            }),
             this.loadingService.lockUIUntilComplete()
           )
         ),

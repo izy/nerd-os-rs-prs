@@ -46,7 +46,7 @@
                 <div class="d-flex align-items-center justify-content-between flex-wrap profile-header">
                     <div>{{ 'SETTINGS.MINING_SETTINGS' | translate }}<span *ngIf="miningUnapplied" class="unapplied"
                             [nbTooltip]="'PROFILES.UNAPPLIED' | translate">&nbsp;*</span></div>
-                    <app-profiles [current]="profileSettings" (applied)="loadSettings()"
+                    <app-profiles [uri]="uri" [current]="profileSettings" (applied)="loadSettings()"
                         (picked)="showProfile($event)"></app-profiles>
                 </div>
             </nb-card-header>

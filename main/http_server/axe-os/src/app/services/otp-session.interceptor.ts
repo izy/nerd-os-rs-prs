@@ -41,7 +41,8 @@ export class OtpSessionInterceptor implements HttpInterceptor {
     return next.handle(authReq).pipe(
       catchError((err: any) => {
         // If the server rejects the request due to auth, clear the local token
-        if (err instanceof HttpErrorResponse && err.status === 401) {
+        // (it is this device's: another one's rejection says nothing about it)
+        if (err instanceof HttpErrorResponse && err.status === 401 && this.shouldAttachOtpSession(req.url)) {
           try {
             this.otpAuth.clearSession();
           } catch { /* ignore */ }

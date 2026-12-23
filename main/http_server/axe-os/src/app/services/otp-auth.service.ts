@@ -80,8 +80,17 @@ export class OtpAuthService {
         );
     }
 
-    /** Ensure we have either a valid session or a one-shot TOTP. */
-    // otp-auth.service.ts
+    /** Whether uri ('' or e.g. http://192.168.0.5) is the device this page came from. */
+    public isOwnDevice(uri: string): boolean {
+        try {
+            return new URL(uri, window.location.origin).origin === window.location.origin;
+        } catch { return false; }
+    }
+
+    /**
+     * Ensure we have either a valid session or a one-shot TOTP. The stored
+     * session is this page's device's: another one (swarm) needs its own code.
+     */
     ensureOtp$(uri: string, title: string, hint: string, options?: EnsureOtpOptions, ttlMs = 24 * 60 * 60 * 1000)
         : Observable<EnsureOtpResult> {
 
@@ -94,6 +103,12 @@ export class OtpAuthService {
             switchMap(info => {
                 const otpEnabled = !!info?.otp;
                 if (!otpEnabled) return of<EnsureOtpResult>({});
+
+                if (!this.isOwnDevice(uri)) {
+                    return this.promptForCode$(title, `${hint} (${new URL(uri).host})`).pipe(
+                        map((totp): EnsureOtpResult => ({ totp })),
+                    );
+                }
 
                 const sess = this.getStoredSession();
                 if (sess) return of<EnsureOtpResult>({});

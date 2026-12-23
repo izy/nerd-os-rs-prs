@@ -19,6 +19,8 @@ import { ISettingsV2 } from '../../models/ISettingsV2';
   styleUrls: ['./profiles.component.scss'],
 })
 export class ProfilesComponent implements OnInit {
+  /** the device (e.g. http://192.168.0.5, from the swarm); '': this one */
+  @Input() uri = '';
   /** a profile was applied: the settings changed */
   @Output() applied = new EventEmitter<number>();
   /** a profile was picked in the dropdown: show its settings, nothing applied */
@@ -46,7 +48,7 @@ export class ProfilesComponent implements OnInit {
   ) { }
 
   ngOnInit(): void {
-    this.system.getProfiles().subscribe({ next: p => this.set(p), error: () => { } });
+    this.system.getProfiles(this.uri).subscribe({ next: p => this.set(p), error: () => { } });
   }
 
   /** Takes a new list; keeps the selection if that profile is still there,
@@ -102,7 +104,7 @@ export class ProfilesComponent implements OnInit {
     if (!name) return;
     const settings$ = this.current
       ? this.current()
-      : this.system.getSettingsV2().pipe(map(c => this.fromSettings(c)));
+      : this.system.getSettingsV2(this.uri).pipe(map(c => this.fromSettings(c)));
     settings$.pipe(
       switchMap(settings => this.store$([...this.profiles, { name, settings }])),
     ).subscribe({
@@ -131,11 +133,11 @@ export class ProfilesComponent implements OnInit {
 
   private store$(list: IProfile[]) {
     return this.otpAuth.ensureOtp$(
-      '',
+      this.uri,
       this.translate.instant('SECURITY.OTP_TITLE'),
       this.translate.instant('SECURITY.OTP_HINT'),
     ).pipe(
-      switchMap(({ totp }: EnsureOtpResult) => this.system.updateProfiles(list, totp)),
+      switchMap(({ totp }: EnsureOtpResult) => this.system.updateProfiles(list, totp, this.uri)),
     );
   }
 
@@ -147,7 +149,7 @@ export class ProfilesComponent implements OnInit {
   public apply(): void {
     const i = this.selectedIndex;
     if (i < 0) return;
-    this.system.applyProfile(i).subscribe({
+    this.system.applyProfile(i, this.uri).subscribe({
       next: r => {
         this.active = r.id;
         this.applied.emit(r.id);
