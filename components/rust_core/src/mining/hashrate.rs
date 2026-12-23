@@ -20,6 +20,8 @@ use crate::util::cutil::{fixed, now_us};
 
 const TAG: &CStr = c"hashrate_monitor";
 const PERIOD: Duration = Duration::from_millis(5000);
+/// A chip without a reply for this long (three missed in a row) counts as 0.
+const SILENT_US: i64 = 12_500_000;
 pub const REG_NONCE_TOTAL_CNT: u8 = 0x90;
 pub const REG_HW_ERROR_CNT: u8 = 0x4c;
 
@@ -44,6 +46,16 @@ impl Counter {
             self.rate = (delta as f64 * 4294967296.0 / dt as f64 / 1000.0) as f32;
         }
         self.prev = Some((now_us, counter));
+    }
+
+    /// No reply for [`SILENT_US`]: no rate, and the next reply is a new
+    /// baseline (the counter may have restarted). True if there was a rate.
+    fn expire(&mut self, now_us: i64) -> bool {
+        if !self.prev.is_some_and(|(t, _)| now_us - t >= SILENT_US) {
+            return false;
+        }
+        self.prev = None;
+        std::mem::take(&mut self.rate) != 0.0
     }
 }
 
@@ -117,8 +129,20 @@ impl Monitor {
     }
 
     /// After both counters were read: total (median filtered) and smoothed
-    /// hashrate; the log line.
-    pub fn cycle(&mut self) -> String {
+    /// hashrate; the log line. A chip that stopped answering no longer
+    /// counts with its last rate.
+    pub fn cycle(&mut self, now_us: i64) -> String {
+        for (i, c) in self.chips.iter_mut().enumerate() {
+            if c.hashes.expire(now_us) {
+                log!(
+                    Warn,
+                    TAG,
+                    "asic {i}: no hashrate counter reply for over {} s",
+                    SILENT_US / 1_000_000
+                );
+            }
+            c.errors.expire(now_us);
+        }
         let rates: Vec<String> = self
             .chips
             .iter()
@@ -221,7 +245,7 @@ pub fn run(env: &mut impl Env) -> ! {
         env.read_counter(REG_HW_ERROR_CNT);
         env.sleep(Duration::from_millis(500));
 
-        let line = with(Monitor::cycle);
+        let line = with(|m| m.cycle(now_us()));
         log!(Info, TAG, "{line}");
 
         // as vTaskDelayUntil(): fixed period, no catching up
@@ -299,27 +323,56 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_chip_counts_as_0() {
+        let mut m = monitor(2);
+        let s = 1_000_000;
+        // 1000 counts per 5 s each
+        for n in 0..4 {
+            m.on_counter(0, 1000 * n, n as i64 * 5 * s);
+            m.on_counter(1, 1000 * n, n as i64 * 5 * s);
+            m.on_errors(1, 10 * n, n as i64 * 5 * s);
+            m.cycle(n as i64 * 5 * s + s);
+        }
+        assert!((m.hashrate - 2.0 * 858.9935).abs() < 0.1);
+        // chip 1 stops answering after 15 s: one or two missed replies
+        // keep its rate, then only chip 0 counts
+        for n in 4..10 {
+            m.on_counter(0, 1000 * n, n as i64 * 5 * s);
+            m.cycle(n as i64 * 5 * s + s);
+            let silent = n >= 6;
+            assert_eq!(m.chips[1].hashes.rate == 0.0, silent, "{n}");
+            assert_eq!(m.chips[1].errors.rate == 0.0, silent, "{n}");
+        }
+        assert!((m.hashrate - 858.9935).abs() < 0.1);
+        // it answers again, its counter restarted: a baseline first
+        m.on_counter(1, 5, 50 * s);
+        assert_eq!(m.chips[1].hashes.rate, 0.0);
+        m.on_counter(1, 1005, 55 * s);
+        assert!((m.chips[1].hashes.rate - 858.9935).abs() < 0.1);
+    }
+
+    #[test]
     fn median_and_smoothing() {
         let mut m = monitor(1);
         m.chips[0].hashes.rate = 100.0;
         // the median starts with zeros: two cycles until it follows
-        m.cycle();
+        m.cycle(0);
         assert_eq!(m.hashrate, 0.0);
-        m.cycle();
+        m.cycle(0);
         assert_eq!(m.hashrate, 0.0);
-        let line = m.cycle();
+        let line = m.cycle(0);
         assert_eq!(m.hashrate, 100.0);
         assert_eq!(line, "chip hashrates: 100.00GH/s (total: 100.000GH/s)");
         // smoothing starts at the first non-zero value
         assert_eq!(m.smoothed, 100.0);
         // a single outlier is filtered
         m.chips[0].hashes.rate = 10_000.0;
-        m.cycle();
+        m.cycle(0);
         assert_eq!(m.hashrate, 100.0);
         m.chips[0].hashes.rate = 200.0;
-        m.cycle();
-        m.cycle();
-        m.cycle();
+        m.cycle(0);
+        m.cycle(0);
+        m.cycle(0);
         assert_eq!(m.hashrate, 200.0);
         assert!(m.smoothed > 100.0 && m.smoothed <= 200.0);
     }
@@ -331,7 +384,7 @@ mod tests {
         for c in &mut m.chips {
             c.hashes.rate = 3.4e9;
         }
-        let line = m.cycle();
+        let line = m.cycle(0);
         assert_eq!(line.matches("GH/s / ").count(), 11);
         assert!(line.len() > 256);
     }
