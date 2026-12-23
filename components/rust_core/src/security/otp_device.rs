@@ -64,14 +64,15 @@ pub fn qr() -> Option<QrCode> {
     QR.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The device identity (and the saved OTP state).
+/// The device identity, and a session key if there is none yet (the saved
+/// OTP state is loaded earlier in the boot).
 pub fn init(hostname: &str, mac: &str, model: &str) {
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Device {
         hostname: hostname.into(),
         mac: mac.into(),
         model: model.into(),
     };
-    otp::load();
+    otp::ensure_session_key();
 }
 
 /// A new secret and its QR code: `ESP_OK`, `ESP_ERR_NOT_FINISHED` (already

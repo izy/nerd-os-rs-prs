@@ -1,8 +1,8 @@
 //! The boot sequence (port of `app_main()` in `main/main.cpp`): early system
 //! setup, the board with its Ethernet, the optional self test, then either
 //! the CAN slave (ASICs fed by the master) or the full stack (pool manager,
-//! system task and display, network, and once a pool user is configured:
-//! OTP, SNTP, alerts, ASICs and the mining, API, monitor, CAN master, OTA
+//! system task and display, network, OTP, SNTP, and once a pool user is
+//! configured: alerts, ASICs and the mining, API, monitor, CAN master, OTA
 //! and stratum tasks), and the idle loop (suspend on shutdown, low heap
 //! warning). The order and the decisions are here; the steps are the
 //! [`Hooks`] (the firmware's: `board/boot_firmware.rs`, with `app_main()`).
@@ -38,9 +38,9 @@ pub fn pool_mode(v: c_int) -> (PoolMode, bool) {
 }
 
 pub trait Hooks {
-    /// watchdog, mbedTLS on PSRAM, NVS, reset reason, config migration, GPIO
-    /// ISR service, netif, default event loop; true if the last reset was
-    /// the task watchdog
+    /// watchdog, mbedTLS on PSRAM, NVS, reset reason, config migration, OTP
+    /// state, GPIO ISR service, netif, default event loop; true if the last
+    /// reset was the task watchdog
     fn early_init(&mut self) -> bool;
     fn board_create(&mut self);
     /// the W5500 if the board has Ethernet (once)
@@ -71,7 +71,7 @@ pub trait Hooks {
     fn log_invalid_pool_mode(&mut self, v: c_int);
     fn create_stratum_manager(&mut self, mode: PoolMode);
     fn stratum_load_settings(&mut self);
-    /// blocks until an interface has an IP
+    /// starts the web server, then blocks until an interface has an IP
     fn setup_network(&mut self);
     fn has_pool_user(&mut self) -> bool;
     fn ap_off_once(&mut self);
@@ -138,6 +138,9 @@ pub fn start<H: Hooks>(h: &mut H) {
     h.system_init();
     h.start_system_tasks();
     h.setup_network();
+    // also without a pool user: an OTP code needs the time
+    h.otp_init();
+    h.sntp_start();
 
     // mining starts once a pool user is configured
     if !h.has_pool_user() {
@@ -145,8 +148,6 @@ pub fn start<H: Hooks>(h: &mut H) {
     }
     h.ap_off_once();
     h.discord_start();
-    h.otp_init();
-    h.sntp_start();
     // alerting only in normal operation
     if watchdog_reset {
         h.discord_watchdog_alert();

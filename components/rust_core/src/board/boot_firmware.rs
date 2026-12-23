@@ -192,6 +192,8 @@ impl Hooks for Firmware {
         // loads (or migrates) the config; the NerdAxe and NerdAxe-γ have one fan
         let single_fan = matches!(crate::config::sdkconfig::BOARD, "NERDAXE" | "NERDAXEGAMMA");
         crate::config::nvs::init(single_fan, crate::config::sdkconfig::OVERHEAT_TEMP as u16);
+        // before the web server runs: it lets everything through without it
+        crate::security::otp::load();
 
         // SAFETY: plain ESP-IDF call with no pointer arguments; an already installed service is
         // tolerated below

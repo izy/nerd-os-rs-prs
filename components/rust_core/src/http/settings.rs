@@ -214,6 +214,12 @@ pub(crate) fn fans(doc: &Json, out: &mut Out) {
     }
 }
 
+/// The writes of the WiFi settings (the network name and its password).
+pub(crate) fn wifi_only(writes: Vec<Write>) -> Vec<Write> {
+    let wifi = |w: &Write| matches!(w.setting, S::WifiSsid | S::WifiPass);
+    writes.into_iter().filter(wifi).collect()
+}
+
 /// ASIC values the handlers only take when not 0.
 pub(crate) fn nonzero(v: &Json) -> Option<u32> {
     uint(v, 0xffff).filter(|&n| n > 0)
@@ -230,6 +236,31 @@ mod tests {
         assert_eq!(hundredths(1e9), 65535);
         assert_eq!(hundredths(f32::NAN), 0);
         assert_eq!(tenths(2.25), 23);
+    }
+
+    #[test]
+    fn only_the_wifi_settings_are_kept() {
+        let body = br#"{"ssid":"home","wifiPass":"secret12","hostname":"x",
+            "stratumURL":"evil","stratumUser":"evil","coreVoltage":1300,
+            "pools":[{"url":"evil","user":"evil","password":"p"}]}"#;
+        let doc = crate::util::ajson::deserialize(body).unwrap();
+        for writes in [
+            crate::http::v1::settings::settings_v1(&doc, true),
+            crate::http::v2::settings::settings_v2(&doc),
+        ] {
+            assert!(writes.len() > 4);
+            let kept: Vec<_> = wifi_only(writes)
+                .into_iter()
+                .map(|w| (w.setting, w.text.unwrap()))
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    (S::WifiSsid, b"home".to_vec()),
+                    (S::WifiPass, b"secret12".to_vec())
+                ]
+            );
+        }
     }
 
     #[test]

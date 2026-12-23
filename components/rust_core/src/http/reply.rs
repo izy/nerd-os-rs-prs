@@ -69,7 +69,8 @@ pub(crate) fn apply_settings(
 
 /// The settings body of `PATCH /api/system` (`v1`, with `dual_pool`) and
 /// `PATCH /api/v2/settings`: the pools whose coinbase verification
-/// settings changed, or the error (400 for invalid JSON is sent).
+/// settings changed, or the error (400 for invalid JSON is sent). Only the
+/// WiFi settings if the request passed without an OTP code.
 pub(crate) fn apply_pool_settings(
     req: &mut Request,
     v1: bool,
@@ -77,16 +78,20 @@ pub(crate) fn apply_pool_settings(
     tag: &CStr,
 ) -> Result<[bool; 2], EspErr> {
     let mut a = Applied::default();
-    let r = if v1 {
-        apply_settings(
-            req,
-            tag,
-            |d| crate::http::v1::settings::settings_v1(d, dual_pool),
-            &mut a,
-        )
-    } else {
-        apply_settings(req, tag, crate::http::v2::settings::settings_v2, &mut a)
+    let wifi_only = req.wifi_only;
+    let parse = |d: &Json| {
+        let writes = if v1 {
+            crate::http::v1::settings::settings_v1(d, dual_pool)
+        } else {
+            crate::http::v2::settings::settings_v2(d)
+        };
+        if wifi_only {
+            crate::http::settings::wifi_only(writes)
+        } else {
+            writes
+        }
     };
+    let r = apply_settings(req, tag, parse, &mut a);
     if r == ESP_OK {
         Ok(a.verify_changed)
     } else {

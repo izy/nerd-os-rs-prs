@@ -761,4 +761,6 @@ When OTP is enabled, write operations require one of:
 - **`X-TOTP` header**: 6-digit TOTP code from authenticator app
 - **`X-OTP-Session` header**: Session token obtained from `POST /api/v2/otp/session`
 
+A code can only be checked once the miner has the time (NTP), so not while it has no network. With the setup access point on and the time not set yet, `PATCH /api/v2/settings` and `PATCH /api/system` take `ssid` and `wifiPass` without a code and ignore everything else.
+
 Session tokens are valid for 24 hours by default. Rate limiting applies: 5 failed TOTP attempts within 60 seconds triggers a 5-minute lockout.

@@ -101,6 +101,10 @@ pub mod flag {
     pub const RECOVERY_ONLY: u16 = 1 << 9;
     /// only outside recovery mode
     pub const NORMAL_ONLY: u16 = 1 << 10;
+    /// `validateOTP()`, except while no code can be checked yet
+    /// (`otp::wifi_setup_only()`): then the handler takes only the WiFi
+    /// settings
+    pub const OTP_OR_WIFI: u16 = 1 << 11;
 }
 
 /// The routes of optional development features, registered before
@@ -171,7 +175,12 @@ pub static ROUTES: [Route; 56] = [
     r(c"/api/v2/dashboard", Get, H::V2Dashboard, API),
     r(c"/api/v2/dashboard", Options, H::Options, PREFLIGHT),
     r(c"/api/v2/settings", Get, H::V2SettingsGet, API),
-    r(c"/api/v2/settings", Patch, H::V2SettingsPatch, API | OTP),
+    r(
+        c"/api/v2/settings",
+        Patch,
+        H::V2SettingsPatch,
+        API | OTP_OR_WIFI,
+    ),
     r(c"/api/v2/settings", Options, H::Options, PREFLIGHT),
     r(c"/api/v2/identify", Get, H::V2Identify, API),
     r(c"/api/v2/identify", Options, H::Options, PREFLIGHT),
@@ -210,7 +219,7 @@ pub static ROUTES: [Route; 56] = [
         CLOSE | NET | CTX,
     ),
     r(c"/api/system/shutdown", Options, H::Options, PREFLIGHT),
-    r(c"/api/system", Patch, H::SettingsPatch, API | OTP),
+    r(c"/api/system", Patch, H::SettingsPatch, API | OTP_OR_WIFI),
     r(c"/api/v2/influx", Patch, H::InfluxPatch, API | OTP),
     r(c"/api/system", Options, H::Options, PREFLIGHT),
     r(c"/api/v2/otp", Patch, H::OtpPatch, API | OTP_FORCE),
@@ -277,7 +286,7 @@ pub fn active(route: &Route, recovery: bool, coredump: bool) -> bool {
 /// Whether the route checks OTP before its handler.
 pub fn needs_otp(route: &Route, recovery: bool) -> bool {
     let f = route.flags;
-    f & (OTP | OTP_FORCE) != 0 || f & OTP_UNLESS_RECOVERY != 0 && !recovery
+    f & (OTP | OTP_FORCE | OTP_OR_WIFI) != 0 || f & OTP_UNLESS_RECOVERY != 0 && !recovery
 }
 
 #[cfg(test)]
@@ -307,6 +316,10 @@ mod tests {
             if changes && !exempt {
                 assert!(needs_otp(rt, false), "{} {:?}", rt.uri(), rt.method);
             }
+        }
+        // without a code while none can be checked: only the settings
+        for rt in ROUTES.iter().filter(|r| r.flags & OTP_OR_WIFI != 0) {
+            assert!(matches!(rt.handler, H::SettingsPatch | H::V2SettingsPatch));
         }
         // the web UI upload works without OTP in recovery mode only
         let www = ROUTES.iter().find(|r| r.handler == H::OtaWww).unwrap();

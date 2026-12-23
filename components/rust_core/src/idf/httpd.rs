@@ -132,6 +132,9 @@ pub type HandlerFn = fn(&mut Request) -> EspErr;
 pub struct Request {
     req: *mut Req,
     kept: Vec<CString>,
+    /// the request passed without an OTP code: only the WiFi settings may be
+    /// changed (`routes::flag::OTP_OR_WIFI`)
+    pub wifi_only: bool,
 }
 
 impl Request {
@@ -142,6 +145,7 @@ impl Request {
         Self {
             req,
             kept: Vec::new(),
+            wifi_only: false,
         }
     }
 

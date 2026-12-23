@@ -113,10 +113,7 @@ impl Otp {
         self.session_key = None;
         let stored = config::get_str(KEY_SESSION_KEY).unwrap_or_default();
         if stored.is_empty() {
-            // OTP enabled with a secret but no session key yet
-            log!(Warn, TAG, "session key empty, initializing ...");
-            self.create_session_key();
-            self.save();
+            // ensure_session_key() creates it
             return;
         }
         let mut key = [0u8; 32];
@@ -163,9 +160,30 @@ pub enum Enrollment {
     Enabled,
 }
 
-/// Loads the saved state (secret, session key, enabled, replay state).
+/// Loads the saved state (secret, session key, enabled, replay state): at
+/// boot before the network, as the web server answers before there is an IP.
 pub fn load() {
     with(Otp::load);
+}
+
+/// Creates the session key of a device without one. Not part of load():
+/// before the network is up the random numbers are only pseudo-random.
+pub fn ensure_session_key() {
+    with(|o| {
+        if o.session_key.is_none() {
+            log!(Warn, TAG, "no session key, initializing ...");
+            o.create_session_key();
+            o.save();
+        }
+    });
+}
+
+/// OTP is on, but no code can be checked yet: a code needs the time, the
+/// time needs the network, and the setup access point is on because there is
+/// none. Without a code only the WiFi settings may be changed then, or a
+/// changed WiFi password would lock the owner out.
+pub fn wifi_setup_only(time_synced: bool, ap_active: bool) -> bool {
+    with(|o| o.enabled) && !time_synced && ap_active
 }
 
 /// A new secret and session key; the enrollment stays active until it is
@@ -410,6 +428,40 @@ mod tests {
         let mut key = [0u8; 32];
         let n = base32_decode(secret.as_bytes(), &mut key);
         format!("{:06}", hotp(&key[..n], (now / 30) as u64))
+    }
+
+    #[test]
+    fn a_loaded_state_is_enforced_before_the_session_key_exists() {
+        let _g = crate::config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::config::load(br#"{"otp_enabled":1,"otp_secret":"JBSWY3DPEHPK3PXP"}"#);
+        load();
+        // the setup access point before the clock is set: WiFi only
+        assert!(wifi_setup_only(false, true));
+        assert!(!wifi_setup_only(true, true) && !wifi_setup_only(false, false));
+        // nothing passes without a session or code; no key yet, no session
+        assert!(!check(
+            api::otp_is_enabled(),
+            false,
+            Some(b"token"),
+            None,
+            |t| verify(t, 0),
+            |_| false
+        ));
+        assert_eq!(mint(60, 0), None);
+        assert_eq!(crate::config::get_str(KEY_SESSION_KEY), None);
+        // the key is made once and kept
+        ensure_session_key();
+        let key = crate::config::get_str(KEY_SESSION_KEY).unwrap();
+        ensure_session_key();
+        load();
+        assert_eq!(crate::config::get_str(KEY_SESSION_KEY), Some(key));
+        assert!(verify(mint(60, 0).unwrap().as_bytes(), 0));
+        // OTP off: no restriction
+        crate::config::load(b"{}");
+        load();
+        assert!(!wifi_setup_only(false, true));
     }
 
     #[test]

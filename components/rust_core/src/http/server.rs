@@ -272,7 +272,18 @@ fn checks_and_handler(req: &mut Request, rc: &RouteCtx) -> EspErr {
         req.send_err(err::E500_INTERNAL_SERVER_ERROR, None);
         return ESP_FAIL;
     }
-    if routes::needs_otp(rc.route, recovery()) {
+    req.wifi_only = flags & flag::OTP_OR_WIFI != 0
+        && crate::security::otp::wifi_setup_only(
+            crate::clock::is_time_synced(),
+            crate::net::netmgr::ap_active(),
+        );
+    if req.wifi_only {
+        log!(
+            Warn,
+            TAG,
+            "OTP on, but no time to check a code yet: only the WiFi settings are taken"
+        );
+    } else if routes::needs_otp(rc.route, recovery()) {
         // forced: also with OTP disabled, and no session token
         let force = flags & flag::OTP_FORCE != 0;
         if validate_otp(req, force) != ESP_OK {
