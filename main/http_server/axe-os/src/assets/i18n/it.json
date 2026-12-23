@@ -157,6 +157,7 @@
     "STRATUM_HOST": "Host Stratum",
     "STRATUM_PORT": "Porta Stratum",
     "STRATUM_USER": "Nome utente",
+    "POOL_USER_REQUIRED": "Inserisci il tuo indirizzo Bitcoin o il tuo nome utente del pool. Senza, il miner non mina.",
     "STRATUM_PASSWORD": "Password",
     "WIFI_SSID": "Rete WiFi (SSID)",
     "WIFI_PASSWORD": "Password WiFi",

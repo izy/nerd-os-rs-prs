@@ -324,6 +324,7 @@ Fields that are easy to miss:
 
 - `apActive`: `true` while the device runs its own setup access point (same flag as in `GET /api/v2/identify`).
 - `absMinCoreVoltage` / `absMaxCoreVoltage`: the board's hard limits for `coreVoltage`, in mV. The Settings page uses them to validate the voltage field.
+- `pools[0].user`: empty on a new miner; it starts mining (after a restart) once a user is saved.
 - `pools[].sv2RequireAuth`: refuse to connect to the pool unless the server certificate is verified against `sv2AuthorityPubkey` (Stratum V2). With no key set, the miner does not connect.
 - `pools[].gbtBlockSize`: solo mining (GBT) with this pool: the largest block in kB of transactions, the most valuable first; 0: empty blocks, 4000: the whole template (default 512). From the next block on.
 - `pidUseMax`: the PID loop follows the highest of the ASIC and voltage regulator temperatures. Only present on boards that support it.

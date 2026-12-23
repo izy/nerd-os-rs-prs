@@ -157,6 +157,7 @@
     "STRATUM_HOST": "Host Stratum",
     "STRATUM_PORT": "Port Stratum",
     "STRATUM_USER": "Nazwa użytkownika",
+    "POOL_USER_REQUIRED": "Wpisz własny adres Bitcoin lub nazwę użytkownika w puli. Bez tego koparka nie kopie.",
     "STRATUM_PASSWORD": "Hasło",
     "WIFI_SSID": "Sieć WiFi (SSID)",
     "WIFI_PASSWORD": "Hasło WiFi",

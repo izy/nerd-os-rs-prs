@@ -157,6 +157,7 @@
     "STRATUM_HOST": "Stratum 主机",
     "STRATUM_PORT": "Stratum 端口",
     "STRATUM_USER": "用户名",
+    "POOL_USER_REQUIRED": "请输入您自己的比特币地址或矿池用户名。未填写时矿机不会挖矿。",
     "STRATUM_PASSWORD": "密码",
     "WIFI_SSID": "WiFi 网络（SSID）",
     "WIFI_PASSWORD": "WiFi 密码",

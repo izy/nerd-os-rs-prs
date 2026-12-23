@@ -360,6 +360,7 @@
                                 <div class="form-control-wrapper">
                                     <input nbInput id="stratumUser" formControlName="stratumUser" type="text" />
                                     <small *ngIf="isGbt(0)">{{ 'SETTINGS.GBT_USER_HINT' | translate }}</small>
+                                    <small *ngIf="form.controls['stratumUser'].invalid" class="text-danger">{{ 'SETTINGS.POOL_USER_REQUIRED' | translate }}</small>
                                 </div>
                             </div>
                         </ng-template>
@@ -688,6 +689,7 @@
                         status="danger">
                         {{ 'COMMON.SAVE' | translate }}
                     </button>
+                    <small *ngIf="form.controls['stratumUser'].invalid" class="text-danger ml-2">{{ 'SETTINGS.POOL_USER_REQUIRED' | translate }}</small>
                 </div>
             </div>
             <div><button nbButton size="small" (click)="restart()" status="danger">{{

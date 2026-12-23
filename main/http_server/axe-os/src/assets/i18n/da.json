@@ -157,6 +157,7 @@
     "STRATUM_HOST": "Stratum-host",
     "STRATUM_PORT": "Stratum-port",
     "STRATUM_USER": "Brugernavn",
+    "POOL_USER_REQUIRED": "Indtast din egen Bitcoin-adresse eller dit brugernavn hos poolen. Uden det miner enheden ikke.",
     "STRATUM_PASSWORD": "Adgangskode",
     "WIFI_SSID": "WiFi-netværk (SSID)",
     "WIFI_PASSWORD": "WiFi-adgangskode",

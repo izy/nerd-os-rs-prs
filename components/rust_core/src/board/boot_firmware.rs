@@ -456,8 +456,7 @@ impl Hooks for Firmware {
     }
 
     fn has_pool_user(&mut self) -> bool {
-        // without the Kconfig default: no user configured, no mining
-        !cfg_str(b"stratumuser", "").is_empty()
+        !crate::config::cfg::stratum_user(0).is_empty()
     }
 
     fn ap_off_once(&mut self) {

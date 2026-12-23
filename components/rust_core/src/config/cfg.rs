@@ -53,9 +53,12 @@ pub fn stratum_url(i: usize) -> CString {
         s(b"fbstratumurl", k::STRATUM_FALLBACK_URL)
     }
 }
+/// Empty for the primary pool until one is saved: without a user there is
+/// no mining, and the Kconfig default (an address of the project) shown as
+/// the setting would be saved along with the first change.
 pub fn stratum_user(i: usize) -> CString {
     if i == 0 {
-        s(b"stratumuser", k::STRATUM_USER)
+        s(b"stratumuser", "")
     } else {
         s(b"fbstratumuser", k::STRATUM_FALLBACK_USER)
     }
@@ -199,4 +202,25 @@ pub fn influx_org() -> CString {
 }
 pub fn influx_prefix() -> CString {
     s(b"influx_prefix", k::INFLUX_PREFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_miner_has_no_pool_user() {
+        let _g = config::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        config::load(b"{}");
+        assert_eq!(stratum_user(0), CString::default());
+        assert_eq!(
+            stratum_user(1).as_bytes(),
+            k::STRATUM_FALLBACK_USER.as_bytes()
+        );
+        config::load(br#"{"stratumuser":"bc1qown.miner"}"#);
+        assert_eq!(stratum_user(0).as_bytes(), b"bc1qown.miner");
+        config::load(b"{}");
+    }
 }
